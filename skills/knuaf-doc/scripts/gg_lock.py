@@ -1638,8 +1638,8 @@ def _anchored_child_main(directory_fd: int, result_fd: int) -> int:
                 result = _recovery_result(resume_id, "blocked", "not_committed", reason)
             else:
                 _run_fault("anchored")
-                # Claim identity checks in legacy resume belong to PR-3.
-                result = _recovery_new(root) if resume_id is None else _recovery_resume(root, resume_id)
+                result = (_recovery_new(root) if resume_id is None else
+                          _recovery_resume(root, resume_id, expected_identity=expected))
         out.write(json.dumps(result).encode("ascii"))
     return 0
 
@@ -1774,7 +1774,7 @@ def _upgrade_offline_anchored(root, *, offline_confirmed, expected_identity, res
             _run_fault("anchored")
             if resume_id is None:
                 return _recovery_new(pin.path)
-            return _recovery_resume(pin.path, resume_id)
+            return _recovery_resume(pin.path, resume_id, expected_identity=expected)
 
     if not sys.executable or not hasattr(os, "fchdir"):
         return _recovery_result(resume_id, "blocked", "not_committed", "anchor_unavailable")
@@ -2078,7 +2078,7 @@ def _validate_chain(root, rdir, claim, claim_sha256):
     return receipts, last
 
 
-def _recovery_resume(root, resume_id):
+def _recovery_resume(root, resume_id, *, expected_identity=None):
     root = Path(root)
     rdir = Path(root) / RECOVERY_DIR / resume_id
     active = Path(root) / ACTIVE_NAME
@@ -2086,6 +2086,15 @@ def _recovery_resume(root, resume_id):
         if not _active_present(root):
             if _completed_chain(root, rdir, resume_id):
                 receipt, sha = _read_stage(rdir, "30-completed")
+                if expected_identity is not None:
+                    try:
+                        claim, claim_sha = _read_stage(rdir, "claim")
+                    except (OSError, ValueError, gg_fs.FsError):
+                        claim, claim_sha = None, None
+                    if (not isinstance(claim, dict) or not isinstance(receipt, dict)
+                            or claim_sha != receipt.get("claim_sha256")
+                            or not gg_fs.same_identity(claim.get("root_identity"), expected_identity)):
+                        return _recovery_result(resume_id, "blocked", "not_committed", "target_changed")
                 return _recovery_result(
                     resume_id, "already_completed", "committed", None,
                     str(rdir / "30-completed.json"), sha,
@@ -2116,6 +2125,10 @@ def _recovery_resume(root, resume_id):
             raise LockError("blocked", "claim_missing")
         if gg_fs.sha256_bytes(cdata) != active_sha:
             raise LockError("blocked", "claim_mismatch")
+        if expected_identity is not None:
+            if not gg_fs.same_identity(claim["root_identity"], expected_identity):
+                return _recovery_result(resume_id, "blocked", "not_committed", "target_changed",
+                                        preserved_paths=_preserved(root, rdir, active))
         # Exclusive resume: same recovery guard, nonblocking.
         try:
             rguard_id = gg_fs.identity(rdir / GUARD_NAME, kind="file")
