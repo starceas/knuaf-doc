@@ -2084,17 +2084,10 @@ def _recovery_resume(root, resume_id, *, expected_identity=None):
     active = Path(root) / ACTIVE_NAME
     try:
         if not _active_present(root):
+            if expected_identity is not None:
+                return _anchored_completed_replay(rdir, resume_id, expected_identity)
             if _completed_chain(root, rdir, resume_id):
                 receipt, sha = _read_stage(rdir, "30-completed")
-                if expected_identity is not None:
-                    try:
-                        claim, claim_sha = _read_stage(rdir, "claim")
-                    except (OSError, ValueError, gg_fs.FsError):
-                        claim, claim_sha = None, None
-                    if (not isinstance(claim, dict) or not isinstance(receipt, dict)
-                            or claim_sha != receipt.get("claim_sha256")
-                            or not gg_fs.same_identity(claim.get("root_identity"), expected_identity)):
-                        return _recovery_result(resume_id, "blocked", "not_committed", "target_changed")
                 return _recovery_result(
                     resume_id, "already_completed", "committed", None,
                     str(rdir / "30-completed.json"), sha,
@@ -2211,6 +2204,33 @@ def _recovery_resume(root, resume_id, *, expected_identity=None):
             getattr(error, "reason", "os_error:%s" % error),
             preserved_paths=preserved,
         )
+
+
+def _anchored_completed_replay(rdir, resume_id, expected_identity):
+    """Compare and report the same claim and receipt bytes the chain verified."""
+    root = rdir.parent.parent
+    completed = rdir / "30-completed.json"
+    try:
+        try:
+            completed.lstat()
+        except FileNotFoundError:
+            return _recovery_result(resume_id, "blocked", "not_committed", "no_active_recovery",
+                                    preserved_paths=_preserved(root, rdir))
+        claim, claim_sha = _read_stage(rdir, "claim")
+        if not isinstance(claim, dict) or claim.get("recovery_id") != resume_id:
+            raise LockError("damaged", "claim_invalid")
+        receipts, last = _validate_chain(root, rdir, claim, claim_sha)
+        if last != "30-completed" or not isinstance(claim.get("root_identity"), dict):
+            raise LockError("damaged", "completed_chain_incomplete")
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        # The validation routine can also reject malformed JSON field shapes.
+        return _recovery_result(resume_id, "blocked", "indeterminate", "completed_chain_unverifiable",
+                                preserved_paths=_preserved(root, rdir))
+    if not gg_fs.same_identity(claim["root_identity"], expected_identity):
+        return _recovery_result(resume_id, "blocked", "not_committed", "target_changed")
+    _, sha = receipts["30-completed"]
+    return _recovery_result(resume_id, "already_completed", "committed", None,
+                            str(completed), sha, _preserved(root, rdir, root / LOCK_DIR), [])
 
 
 def _completed_chain(root, rdir, resume_id):
