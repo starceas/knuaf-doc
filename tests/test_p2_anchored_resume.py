@@ -207,3 +207,62 @@ class AnchoredResumeCase(unittest.TestCase):
                 self.assertEqual((result["status"], result["commit_state"], result["receipt_sha256"]),
                                  ("already_completed", "committed", verified_sha))
                 self.assertEqual(snapshot(root), before)
+
+    def _assert_completed_chain_unverifiable(self, root: Path, rid: str, transport: str) -> None:
+        before = snapshot(root)
+        result = self._resume(root, rid, transport)
+        self.assertEqual(snapshot(root), before)
+        self.assertEqual((result["status"], result["reason"], result["commit_state"]),
+                         ("blocked", "completed_chain_unverifiable", "indeterminate"))
+        self.assertIsNone(result["receipt_sha256"])
+
+    def test_malformed_completed_claim_identity_is_indeterminate(self) -> None:
+        for transport in self.transports:
+            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                with self._workspace_identities(transport, root):
+                    completed = gg_lock.upgrade_offline(root, offline_confirmed=True)
+                    self.assertEqual(completed["status"], "completed", completed)
+                    rid = completed["recovery_id"]
+                    rdir = root / gg_lock.RECOVERY_DIR / rid
+                    path = rdir / "claim.json"
+                    claim = json.loads(path.read_bytes())
+                    valid = claim["root_identity"]
+                    for recorded in ({}, dict(valid, platform="unknown"), dict(valid, kind="file"),
+                                     dict(valid, device=-1), dict(valid, inode=True)):
+                        with self.subTest(recorded=recorded):
+                            claim["root_identity"] = recorded
+                            payload = gg_fs.canonical_json_bytes(claim)
+                            path.write_bytes(payload)
+                            claim_sha = gg_fs.sha256_bytes(payload)
+                            # Keep the receipt chain consistent so only the identity
+                            # shape, not a broken hash link, can reject the replay.
+                            prev = None
+                            for stage in gg_lock.STAGES:
+                                receipt_path = rdir / (stage + ".json")
+                                receipt = json.loads(receipt_path.read_bytes())
+                                receipt.update(claim_sha256=claim_sha, previous_sha256=prev)
+                                payload = gg_fs.canonical_json_bytes(receipt)
+                                receipt_path.write_bytes(payload)
+                                prev = gg_fs.sha256_bytes(payload)
+
+                            self._assert_completed_chain_unverifiable(root, rid, transport)
+
+    def test_overdeep_completed_claim_is_indeterminate(self) -> None:
+        for transport in self.transports:
+            with self.subTest(transport=transport), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                with self._workspace_identities(transport, root):
+                    completed = gg_lock.upgrade_offline(root, offline_confirmed=True)
+                    self.assertEqual(completed["status"], "completed", completed)
+                    rid = completed["recovery_id"]
+                    path = root / gg_lock.RECOVERY_DIR / rid / "claim.json"
+                    # 3.12+ C JSON scanner ignores the recursion limit; exceed its C-stack guard.
+                    depth = 1_000_000
+                    path.write_bytes(b'{"nested":' + b"[" * depth + b"0" + b"]" * depth + b"}")
+                    with self.assertRaises(RecursionError):
+                        json.loads(path.read_bytes())
+
+                    self._assert_completed_chain_unverifiable(root, rid, transport)

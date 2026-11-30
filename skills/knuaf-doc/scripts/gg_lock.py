@@ -2220,13 +2220,20 @@ def _anchored_completed_replay(rdir, resume_id, expected_identity):
         if not isinstance(claim, dict) or claim.get("recovery_id") != resume_id:
             raise LockError("damaged", "claim_invalid")
         receipts, last = _validate_chain(root, rdir, claim, claim_sha)
-        if last != "30-completed" or not isinstance(claim.get("root_identity"), dict):
+        if last != "30-completed":
             raise LockError("damaged", "completed_chain_incomplete")
-    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        recorded = claim.get("root_identity")
+        # Match the input identity shape, without requiring the local platform.
+        if (not isinstance(recorded, dict) or recorded.get("platform") not in ("darwin", "linux", "win32")
+                or recorded.get("kind") != "directory"
+                or type(recorded.get("device")) is not int or recorded["device"] < 0
+                or type(recorded.get("inode")) is not int or recorded["inode"] < 1):
+            raise LockError("damaged", "completed_claim_identity_invalid")
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError):
         # The validation routine can also reject malformed JSON field shapes.
         return _recovery_result(resume_id, "blocked", "indeterminate", "completed_chain_unverifiable",
                                 preserved_paths=_preserved(root, rdir))
-    if not gg_fs.same_identity(claim["root_identity"], expected_identity):
+    if not gg_fs.same_identity(recorded, expected_identity):
         return _recovery_result(resume_id, "blocked", "not_committed", "target_changed")
     _, sha = receipts["30-completed"]
     return _recovery_result(resume_id, "already_completed", "committed", None,
