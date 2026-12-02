@@ -808,3 +808,106 @@ def _publish_bytes_noreplace(path, data, *, parent_identity, existing_sha256=Non
         except FileNotFoundError:
             pass
     return result
+
+
+_FILESYSTEM_TYPES = frozenset({
+    "fat32", "exfat", "ntfs", "apfs", "hfs",
+    "ext4", "btrfs", "xfs", "tmpfs", "other", "unknown",
+})
+_FILESYSTEM_ALIASES = {
+    "fat": "fat32", "fat12": "fat32", "fat16": "fat32", "fat32": "fat32",
+    "msdos": "fat32", "vfat": "fat32", "exfat": "exfat",
+    "ntfs": "ntfs", "ntfs3": "ntfs", "apfs": "apfs",
+    "hfs": "hfs", "hfs+": "hfs", "hfsplus": "hfs",
+    "ext2": "ext4", "ext3": "ext4", "ext4": "ext4",
+    "btrfs": "btrfs", "xfs": "xfs", "tmpfs": "tmpfs",
+}
+_LINUX_FS_MAGIC = {
+    0x4D44: "fat32", 0x2011BAB0: "exfat", 0x5346544E: "ntfs", 0x7366746E: "ntfs",
+    0xEF53: "ext4", 0x9123683E: "btrfs", 0x58465342: "xfs", 0x01021994: "tmpfs",
+    0x4244: "hfs", 0x482B: "hfs", 0x4858: "hfs",
+}
+
+
+class _DarwinStatFS(ctypes.Structure):
+    # Matches __DARWIN_STRUCT_STATFS64 in <sys/mount.h> (sizeof == 2168).
+    _fields_ = [
+        ("f_bsize", ctypes.c_uint32), ("f_iosize", ctypes.c_int32),
+        ("f_blocks", ctypes.c_uint64), ("f_bfree", ctypes.c_uint64),
+        ("f_bavail", ctypes.c_uint64), ("f_files", ctypes.c_uint64),
+        ("f_ffree", ctypes.c_uint64), ("f_fsid", ctypes.c_int32 * 2),
+        ("f_owner", ctypes.c_uint32), ("f_type", ctypes.c_uint32),
+        ("f_flags", ctypes.c_uint32), ("f_fssubtype", ctypes.c_uint32),
+        ("f_fstypename", ctypes.c_char * 16), ("f_mntonname", ctypes.c_char * 1024),
+        ("f_mntfromname", ctypes.c_char * 1024), ("f_flags_ext", ctypes.c_uint32),
+        ("f_reserved", ctypes.c_uint32 * 7),
+    ]
+
+
+class _LinuxStatFS(ctypes.Structure):
+    # f_type is the leading __fsword_t field across Linux architectures.
+    _fields_ = [("f_type", ctypes.c_long), ("_pad", ctypes.c_byte * 512)]
+
+
+def _normalize_filesystem_name(raw) -> str:
+    if isinstance(raw, bytes):
+        raw = raw.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+    if not isinstance(raw, str):
+        return "unknown"
+    name = raw.strip().lower()
+    return _FILESYSTEM_ALIASES.get(name, "other") if name else "unknown"
+
+
+def _fd_filesystem_type(fd: int) -> str:
+    """Return a canonical lowercase filesystem name for an open POSIX fd."""
+    if type(fd) is not int or fd < 0:
+        return "unknown"
+    try:
+        libc = _get_libc()
+        if sys.platform == "darwin":
+            fn = getattr(libc, "fstatfs$INODE64", None) or getattr(libc, "fstatfs", None)
+            if fn is None:
+                return "unknown"
+            fn.argtypes = [ctypes.c_int, ctypes.POINTER(_DarwinStatFS)]
+            fn.restype = ctypes.c_int
+            buf = _DarwinStatFS()
+            return _normalize_filesystem_name(buf.f_fstypename) if fn(fd, ctypes.byref(buf)) == 0 else "unknown"
+        if sys.platform.startswith("linux"):
+            fn = getattr(libc, "fstatfs", None)
+            if fn is None:
+                return "unknown"
+            fn.argtypes = [ctypes.c_int, ctypes.POINTER(_LinuxStatFS)]
+            fn.restype = ctypes.c_int
+            buf = _LinuxStatFS()
+            if fn(fd, ctypes.byref(buf)) != 0:
+                return "unknown"
+            magic = buf.f_type & 0xFFFFFFFF
+            return _LINUX_FS_MAGIC.get(magic, "other") if magic else "unknown"
+    except (OSError, AttributeError, ValueError, TypeError, ctypes.ArgumentError):
+        return "unknown"
+    return "unknown"
+
+
+def _pinned_filesystem_type(directory, *, winfs=None) -> str:
+    """Return a canonical lowercase filesystem name for an open Windows pin."""
+    reader = getattr(gg_winfs if winfs is None else winfs, "_pinned_filesystem_name", None)
+    if reader is None:
+        return "unknown"
+    try:
+        return _normalize_filesystem_name(reader(directory))
+    except Exception:
+        return "unknown"
+
+
+def _path_filesystem_type(path) -> str:
+    """Best-effort canonical filesystem name for lock status diagnostics."""
+    try:
+        if sys.platform == "win32":
+            return _normalize_filesystem_name(gg_winfs._path_filesystem_name(path))
+        fd = open_directory_nofollow(path)
+        try:
+            return _fd_filesystem_type(fd)
+        finally:
+            os.close(fd)
+    except Exception:
+        return "unknown"
