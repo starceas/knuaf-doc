@@ -326,6 +326,18 @@ def _read_protocol(lockdir):
     return proto, data, ident
 
 
+def _valid_identity_shape(ident, kind, *, platforms=("darwin", "linux", "win32")):
+    return (
+        isinstance(ident, dict)
+        and ident.get("platform") in platforms
+        and ident.get("kind") == kind
+        and type(ident.get("device")) is int
+        and ident["device"] >= 0
+        and type(ident.get("inode")) is int
+        and ident["inode"] >= 1
+    )
+
+
 def _relocation_candidate(proto, root_id, dir_id, guard_path):
     """True when the control objects describe a coherent v2 lock whose
     three identities are all foreign to this root and whose guard is a
@@ -333,20 +345,6 @@ def _relocation_candidate(proto, root_id, dir_id, guard_path):
     leaves behind. Diagnosis only — no caller may grant anything from
     it, and any doubt (a missing or malformed identity) is False rather
     than 'different'."""
-
-    def plain_int(value):
-        return isinstance(value, int) and not isinstance(value, bool)
-
-    def shape_ok(ident, kind):
-        if not isinstance(ident, dict) or ident.get("kind") != kind:
-            return False
-        for key in ("platform", "device", "inode"):
-            if key not in ident:
-                return False
-        if ident["platform"] not in ("darwin", "linux", "win32"):
-            return False
-        return (plain_int(ident["device"]) and ident["device"] >= 0
-                and plain_int(ident["inode"]) and ident["inode"] >= 1)
 
     try:
         if not isinstance(proto, dict):
@@ -361,11 +359,11 @@ def _relocation_candidate(proto, root_id, dir_id, guard_path):
         root_proto_id = proto.get("root_identity")
         dir_proto_id = proto.get("directory_identity")
         guard_proto_id = proto.get("guard_identity")
-        if not shape_ok(root_proto_id, "directory"):
+        if not _valid_identity_shape(root_proto_id, "directory"):
             return False
-        if not shape_ok(dir_proto_id, "directory"):
+        if not _valid_identity_shape(dir_proto_id, "directory"):
             return False
-        if not shape_ok(guard_proto_id, "file"):
+        if not _valid_identity_shape(guard_proto_id, "file"):
             return False
         # One platform across all three: a foreign volume or OS, not a
         # mixed-up record.
@@ -1599,11 +1597,7 @@ def _anchor_wait_go() -> bool:
 def _anchor_input_reason(expected, resume_id) -> str | None:
     if resume_id is not None and not _is_canonical_uuid(resume_id):
         return "recovery_id_invalid"
-    if not isinstance(expected, dict) or (
-        expected.get("platform") != sys.platform or expected.get("kind") != "directory"
-        or type(expected.get("device")) is not int or expected["device"] < 0
-        or type(expected.get("inode")) is not int or expected["inode"] < 1
-    ):
+    if not _valid_identity_shape(expected, "directory", platforms=(sys.platform,)):
         return "target_changed"
     return None
 
@@ -1784,9 +1778,14 @@ def _upgrade_offline_anchored(root, *, offline_confirmed, expected_identity, res
             # Keep the entire chain pinned through cleanup. Only its
             # validated absolute path is independent of process cwd.
             _run_fault("anchored")
-            if resume_id is None:
-                return _recovery_new(pin.path)
-            return _recovery_resume(pin.path, resume_id, expected_identity=expected)
+            try:
+                if resume_id is None:
+                    return _recovery_new(pin.path)
+                return _recovery_resume(pin.path, resume_id, expected_identity=expected)
+            except RecursionError:
+                return _recovery_result(
+                    resume_id, "blocked", "indeterminate", "anchored_worker_failed",
+                )
 
     if not sys.executable or not hasattr(os, "fchdir"):
         return _recovery_result(resume_id, "blocked", "not_committed", "anchor_unavailable")
@@ -2066,8 +2065,9 @@ def _recovery_error_result(root, rid, rdir, active, reason):
 
 
 def _commit_point_verified(root, rdir):
-    """True: valid claim-anchored 30-completed + matching new control.
-    False: clearly pre-commit. None: cannot determine."""
+    """True: valid claim-anchored 30-completed + matching live control for root.
+    False: clearly pre-commit or proven foreign completed record.
+    None: cannot determine."""
     rdir = Path(rdir)
     try:
         (rdir / "30-completed.json").lstat()
@@ -2094,17 +2094,88 @@ def _commit_point_verified(root, rdir):
         return None
     receipt, _sha = receipts["30-completed"]
     try:
-        status, _detail = _inspect(root)
-    except (OSError, ValueError, gg_fs.FsError, LockError):
+        status, detail = _inspect(root)
+    except (OSError, ValueError, gg_fs.FsError, LockError, RecursionError):
         return None
-    proto = status["protocol"] or {}
-    ok = (
-        status["structure"] == "ready"
+    root_id = detail.get("root_identity") if isinstance(detail, dict) else None
+    claim_root_id = claim.get("root_identity")
+    if (
+        not _valid_identity_shape(root_id, "directory")
+        or not _valid_identity_shape(claim_root_id, "directory")
+    ):
+        return None
+    proto = (
+        status["protocol"]
+        if isinstance(status.get("protocol"), dict)
+        else None
+    )
+    proto_root_id = proto.get("root_identity") if proto is not None else None
+    guard_id = detail.get("guard_identity") if isinstance(detail, dict) else None
+    receipt_guard_id = receipt.get("installed_guard_identity")
+    protocol_matches_receipt = (
+        proto is not None
+        and _valid_identity_shape(proto_root_id, "directory")
         and isinstance(receipt.get("recovery_id"), str)
         and proto.get("recovery_id") == receipt.get("recovery_id")
         and isinstance(receipt.get("current_workspace_id"), str)
         and proto.get("workspace_id")
         == receipt.get("current_workspace_id")
+        and isinstance(detail.get("protocol_sha256"), str)
+        and isinstance(receipt.get("current_protocol_sha256"), str)
+        and detail.get("protocol_sha256")
+        == receipt.get("current_protocol_sha256")
+    )
+    if not gg_fs.same_identity(claim_root_id, root_id):
+        proto_dir_id = (
+            proto.get("directory_identity") if proto is not None else None
+        )
+        proto_guard_id = (
+            proto.get("guard_identity") if proto is not None else None
+        )
+        copied_guard_intact = False
+        if (
+            status["structure"] == "damaged"
+            and status.get("reason") == "directory_identity_mismatch"
+            and _valid_identity_shape(proto_dir_id, "directory")
+            and _valid_identity_shape(proto_guard_id, "file")
+            and gg_fs.same_identity(proto_guard_id, receipt_guard_id)
+        ):
+            try:
+                guard_st = os.lstat(str(Path(root) / LOCK_DIR / GUARD_NAME))
+            except OSError:
+                guard_st = None
+            copied_guard_intact = (
+                guard_st is not None
+                and not stat.S_ISLNK(guard_st.st_mode)
+                and not (
+                    getattr(guard_st, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                )
+                and stat.S_ISREG(guard_st.st_mode)
+                and guard_st.st_size >= 1
+            )
+        foreign_control_intact = (
+            (
+                status["structure"] == "ready"
+                and _valid_identity_shape(guard_id, "file")
+                and gg_fs.same_identity(guard_id, receipt_guard_id)
+            )
+            or copied_guard_intact
+        )
+        foreign_ok = (
+            protocol_matches_receipt
+            and gg_fs.same_identity(proto_root_id, claim_root_id)
+            and _valid_identity_shape(receipt_guard_id, "file")
+            and foreign_control_intact
+        )
+        return False if foreign_ok else None
+    ok = (
+        status["structure"] == "ready"
+        and protocol_matches_receipt
+        and gg_fs.same_identity(proto_root_id, root_id)
+        and _valid_identity_shape(guard_id, "file")
+        and _valid_identity_shape(receipt_guard_id, "file")
+        and gg_fs.same_identity(guard_id, receipt_guard_id)
     )
     return True if ok else None
 
@@ -2302,10 +2373,7 @@ def _anchored_completed_replay(rdir, resume_id, expected_identity):
             raise LockError("damaged", "completed_chain_incomplete")
         recorded = claim.get("root_identity")
         # Match the input identity shape, without requiring the local platform.
-        if (not isinstance(recorded, dict) or recorded.get("platform") not in ("darwin", "linux", "win32")
-                or recorded.get("kind") != "directory"
-                or type(recorded.get("device")) is not int or recorded["device"] < 0
-                or type(recorded.get("inode")) is not int or recorded["inode"] < 1):
+        if not _valid_identity_shape(recorded, "directory"):
             raise LockError("damaged", "completed_claim_identity_invalid")
     except (OSError, ValueError, AttributeError, KeyError, TypeError, RecursionError):
         # The validation routine can also reject malformed JSON field shapes.
