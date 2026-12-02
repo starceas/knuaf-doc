@@ -604,6 +604,198 @@ class RecoveryCase(ContractCase):
         self.assertFalse(res["trusted"])
         self.assertEqual(res["reason"], "chain_missing")
 
+    def test_post_commit_io_error_verifies_commit_point_new_and_resume(self):
+        # I-01: OSError/FsError after 30-completed.json must verify the
+        # commit point rather than reporting not_committed, and must
+        # report indeterminate when verification itself is blocked.
+        for exc_label, exc_factory in (
+            ("os_error", lambda: OSError("simulated post-commit io")),
+            ("fs_error", lambda: gg_fs.FsError("simulated_fs_io")),
+        ):
+            for mode in ("new", "resume"):
+                for verify_mode in ("verifiable", "receipt_unreadable", "inspect_blocked"):
+                    with self.subTest(exc=exc_label, mode=mode, verify=verify_mode):
+                        sub = Path(self.tmp.name) / f"i01-{exc_label}-{mode}-{verify_mode}"
+                        sub.mkdir()
+                        (sub / "project.json").write_text('{"schema_version":2,"revision":0}')
+                        resume_id = None
+                        if mode == "resume":
+                            with patch.object(gg_lock, "_FAULT", _boom("after_active")):
+                                with self.assertRaises(RuntimeError):
+                                    gg_lock.upgrade_offline(sub, offline_confirmed=True)
+                            resume_id = json.loads(
+                                (sub / gg_lock.ACTIVE_NAME).read_bytes()
+                            )["recovery_id"]
+
+                        orig_read_bytes = gg_fs.read_bytes
+                        orig_inspect = gg_lock._inspect
+                        fault_fired = {"value": False}
+
+                        def fire_after_30(stage):
+                            if stage == "after_30-completed":
+                                fault_fired["value"] = True
+                                raise exc_factory()
+
+                        def blocked_read_bytes(path):
+                            if fault_fired["value"] and Path(path).name == "30-completed.json":
+                                raise PermissionError("cannot read 30-completed")
+                            return orig_read_bytes(path)
+
+                        def blocked_inspect(root):
+                            if fault_fired["value"]:
+                                raise gg_fs.FsError("inspect_denied")
+                            return orig_inspect(root)
+
+                        with patch.object(gg_lock, "_FAULT", fire_after_30):
+                            if verify_mode == "receipt_unreadable":
+                                ctx = patch.object(gg_fs, "read_bytes", side_effect=blocked_read_bytes)
+                            elif verify_mode == "inspect_blocked":
+                                ctx = patch.object(gg_lock, "_inspect", side_effect=blocked_inspect)
+                            else:
+                                ctx = patch.object(gg_lock, "_inspect", side_effect=orig_inspect)
+                            with ctx:
+                                result = gg_lock.upgrade_offline(
+                                    sub, offline_confirmed=True, resume_id=resume_id
+                                )
+
+                        self.assertEqual(result["status"], "blocked", result)
+                        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                        rid = result["recovery_id"]
+                        self.assertTrue((sub / ".gg-recovery" / rid / "30-completed.json").exists())
+                        self.assertTrue((sub / gg_lock.ACTIVE_NAME).exists())
+                        if verify_mode == "verifiable":
+                            self.assertEqual(result["commit_state"], "committed_cleanup_pending", result)
+                        else:
+                            self.assertEqual(result["commit_state"], "indeterminate", result)
+                            self.assertTrue(
+                                result["reason"].startswith("commit_state_unverifiable:"),
+                                result,
+                            )
+                        # Without restarting or calling _kill_recovery_caps(),
+                        # resuming the same recovery id finishes cleanup cleanly.
+                        done = gg_lock.upgrade_offline(
+                            sub, offline_confirmed=True, resume_id=rid
+                        )
+                        self.assertEqual(
+                            (done["status"], done["commit_state"]),
+                            ("completed", "committed"),
+                            done,
+                        )
+                        self.assertFalse((sub / gg_lock.ACTIVE_NAME).exists())
+
+    def test_failed_recovery_releases_own_guard_for_in_process_resume(self):
+        # I-02: failure in _recovery_new or _recovery_resume must release
+        # only this call's guard handles and registry entry, keep on-disk
+        # recovery records intact, and allow same-process resume without
+        # _kill_recovery_caps().
+        gg_lock.install_new(self.root)
+        self._project()
+        self._replace_guard()
+        old_lock_id = gg_fs.identity(self.root / ".gg-lock", kind="directory")
+
+        # 1) _recovery_new fails at stage 10 quarantine_failed.
+        def fail_quarantine(src, dst, **kw):
+            if Path(dst).name == "original-lock":
+                return gg_fs.FsWriteResult(
+                    "not_installed", "permission_denied", dst,
+                    preserved_paths=[str(src)],
+                )
+            return orig_rename(src, dst, **kw)
+
+        orig_rename = gg_fs.rename_noreplace
+        with patch.object(gg_fs, "rename_noreplace", side_effect=fail_quarantine):
+            first = gg_lock.upgrade_offline(self.root, offline_confirmed=True)
+        self.assertEqual(
+            (first["status"], first["reason"], first["commit_state"]),
+            ("blocked", "quarantine_failed:permission_denied", "not_committed"),
+        )
+        rid = first["recovery_id"]
+        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+        # On-disk recovery evidence must be preserved.
+        self.assertTrue((self.root / gg_lock.ACTIVE_NAME).exists())
+        self.assertTrue((self._rdir(rid) / "claim.json").exists())
+        self.assertTrue((self._rdir(rid) / "00-prepared.json").exists())
+        self.assertTrue((self._rdir(rid) / "guard").exists())
+
+        # 2) Resume fails before rec_cap registration (_validate_chain):
+        # the already-locked rfd must still be released.
+        with patch.object(
+            gg_lock, "_validate_chain",
+            side_effect=gg_lock.LockError("damaged", "transient_chain_error"),
+        ):
+            pre_cap_fail = gg_lock.upgrade_offline(
+                self.root, offline_confirmed=True, resume_id=rid
+            )
+        self.assertEqual(
+            (pre_cap_fail["status"], pre_cap_fail["reason"], pre_cap_fail["commit_state"]),
+            ("blocked", "transient_chain_error", "not_committed"),
+        )
+        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+
+        # 3) Resume fails after stage 20 installs and locks _new_fd:
+        # both _fd and _new_fd must be released for same-process retry.
+        def fail_after_install(stage):
+            if stage == "after_install":
+                raise OSError("transient post-install io")
+
+        with patch.object(gg_lock, "_FAULT", fail_after_install):
+            post_install_fail = gg_lock.upgrade_offline(
+                self.root, offline_confirmed=True, resume_id=rid
+            )
+        self.assertEqual(
+            (post_install_fail["status"], post_install_fail["commit_state"]),
+            ("blocked", "not_committed"),
+        )
+        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+        self.assertTrue((self.root / gg_lock.ACTIVE_NAME).exists())
+
+        # 4) Another holder's guard and registry entry must stay untouched
+        # when our resume fails with recovery_guard_busy.
+        port = gg_lock._PORT
+        other_fd = port.open_guard(self._rdir(rid) / "guard")
+        port.lock(other_fd)
+        sentinel = gg_lock._RecoveryCapability()
+        sentinel.released = False
+        gg_lock._RECOVERY_CAPS[id(sentinel)] = sentinel
+        try:
+            busy = gg_lock.upgrade_offline(
+                self.root, offline_confirmed=True, resume_id=rid
+            )
+            self.assertEqual(busy["status"], "blocked")
+            self.assertTrue(busy["reason"].startswith("recovery_guard"), busy)
+            self.assertIn(id(sentinel), gg_lock._RECOVERY_CAPS)
+            self.assertFalse(sentinel.released)
+            # Confirm other_fd still holds the OS lock.
+            probe_fd = port.open_guard(self._rdir(rid) / "guard")
+            try:
+                with self.assertRaises(OSError):
+                    port.lock(probe_fd)
+            finally:
+                os.close(probe_fd)
+        finally:
+            gg_lock._RECOVERY_CAPS.pop(id(sentinel), None)
+            port.unlock(other_fd)
+            os.close(other_fd)
+
+        # 5) Same-process resume without _kill_recovery_caps() completes.
+        done = gg_lock.upgrade_offline(
+            self.root, offline_confirmed=True, resume_id=rid
+        )
+        self.assertEqual(
+            (done["status"], done["commit_state"]),
+            ("completed", "committed"),
+            done,
+        )
+        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+        self._assert_valid_chain(rid)
+        self.assertTrue(gg_fs.same_identity(
+            gg_fs.identity(self._rdir(rid) / "original-lock", kind="directory"),
+            old_lock_id,
+        ))
+        self.assertFalse((self.root / gg_lock.ACTIVE_NAME).exists())
+        with gg_lock.Lock(self.root):
+            pass
+
 
 if __name__ == "__main__":
     unittest.main()
