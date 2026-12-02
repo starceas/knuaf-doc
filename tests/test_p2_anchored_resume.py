@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tests._harness import runtime
+from tests._harness import SCRIPTS, runtime
 from tests.test_p2_recovery import _boom, _kill_recovery_caps
 
 gg_fs = runtime("gg_fs")
@@ -19,6 +19,50 @@ identity = gg_fs.identity
 
 def snapshot(root: Path) -> dict[Path, bytes | None]:
     return {p.relative_to(root): None if p.is_dir() else p.read_bytes() for p in root.rglob("*")}
+
+
+_POST_COMMIT_FAULT_WORKER = r"""
+import sys
+from pathlib import Path
+
+scripts, verify_mode = sys.argv[1], sys.argv[2]
+sys.path.insert(0, scripts)
+import gg_fs
+import gg_lock
+import gg_lock_child
+
+fired = {"value": False}
+orig_read_bytes = gg_fs.read_bytes
+orig_inspect = gg_lock._inspect
+
+
+def fault(stage):
+    if stage == "after_30-completed":
+        fired["value"] = True
+        raise OSError("injected post-commit io error")
+
+
+def blocked_read_bytes(path):
+    if fired["value"] and Path(path).name == "30-completed.json":
+        raise PermissionError("injected receipt read denial")
+    return orig_read_bytes(path)
+
+
+def blocked_inspect(root):
+    if fired["value"]:
+        raise gg_fs.FsError("injected_inspect_denial")
+    return orig_inspect(root)
+
+
+gg_lock._FAULT = fault
+if verify_mode == "receipt_unreadable":
+    gg_fs.read_bytes = blocked_read_bytes
+elif verify_mode == "inspect_blocked":
+    gg_lock._inspect = blocked_inspect
+
+sys.argv[1:] = sys.argv[-2:]
+sys.exit(gg_lock_child.main())
+"""
 
 
 class AnchoredResumeCase(unittest.TestCase):
@@ -266,3 +310,212 @@ class AnchoredResumeCase(unittest.TestCase):
                         json.loads(path.read_bytes())
 
                     self._assert_completed_chain_unverifiable(root, rid, transport)
+
+    def _anchored_call(self, root: Path, rid: str | None, transport: str):
+        expected = gg_fs.identity(root, kind="directory")
+        with ExitStack() as boundary:
+            if transport == "windows-pin":
+                pin = SimpleNamespace(path=root)
+                fake = SimpleNamespace(
+                    supported=lambda: True,
+                    Directory=lambda path: nullcontext(pin),
+                    pinned_identity=lambda directory: gg_fs.identity(directory.path, kind="directory"),
+                )
+                boundary.enter_context(patch.object(gg_lock, "sys", SimpleNamespace(platform="win32")))
+                boundary.enter_context(patch.object(gg_lock, "gg_winfs", fake))
+                boundary.enter_context(
+                    patch.object(
+                        gg_lock, "_FAULT",
+                        lambda stage: boundary.close() if stage == "anchored" else None,
+                    )
+                )
+            return gg_lock._upgrade_offline_anchored(
+                root, offline_confirmed=True, expected_identity=expected, resume_id=rid)
+
+    def test_post_commit_io_error_classifies_commit_state(self) -> None:
+        # I-01 across both POSIX worker and Windows-pin stand-in paths.
+        for transport in self.transports:
+            for mode in ("new", "resume"):
+                for verify_mode in ("verifiable", "receipt_unreadable", "inspect_blocked"):
+                    with self.subTest(
+                        transport=transport, mode=mode, verify=verify_mode,
+                    ), tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp).resolve()
+                        (root / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                        with self._workspace_identities(transport, root):
+                            rid = self._interrupted(root) if mode == "resume" else None
+                            if transport == "posix":
+                                argv = (
+                                    "-I", "-X", "utf8", "-c", _POST_COMMIT_FAULT_WORKER,
+                                    str(SCRIPTS), verify_mode,
+                                )
+                                with patch.object(gg_lock, "_ANCHOR_CHILD_ARGV", argv):
+                                    result = self._anchored_call(root, rid, transport)
+                            else:
+                                fired = {"value": False}
+                                orig_read_bytes = gg_fs.read_bytes
+                                orig_inspect = gg_lock._inspect
+
+                                def post_fault(stage):
+                                    if stage == "after_30-completed":
+                                        fired["value"] = True
+                                        raise OSError("injected post-commit io error")
+
+                                def blocked_read_bytes(path):
+                                    if fired["value"] and Path(path).name == "30-completed.json":
+                                        raise PermissionError("injected receipt read denial")
+                                    return orig_read_bytes(path)
+
+                                def blocked_inspect(target):
+                                    if fired["value"]:
+                                        raise gg_fs.FsError("injected_inspect_denial")
+                                    return orig_inspect(target)
+
+                                with ExitStack() as faults:
+                                    faults.enter_context(patch.object(gg_lock, "_FAULT", post_fault))
+                                    if verify_mode == "receipt_unreadable":
+                                        faults.enter_context(
+                                            patch.object(gg_fs, "read_bytes", side_effect=blocked_read_bytes)
+                                        )
+                                    elif verify_mode == "inspect_blocked":
+                                        faults.enter_context(
+                                            patch.object(gg_lock, "_inspect", side_effect=blocked_inspect)
+                                        )
+                                    result = self._anchored_call(root, rid, transport)
+
+                            self.assertEqual(result["status"], "blocked", result)
+                            self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                            out_rid = result["recovery_id"]
+                            self.assertTrue((root / gg_lock.RECOVERY_DIR / out_rid / "30-completed.json").exists())
+                            self.assertTrue((root / gg_lock.ACTIVE_NAME).exists())
+                            if verify_mode == "verifiable":
+                                self.assertEqual(result["commit_state"], "committed_cleanup_pending", result)
+                            else:
+                                self.assertEqual(result["commit_state"], "indeterminate", result)
+                                self.assertTrue(
+                                    result["reason"].startswith("commit_state_unverifiable:"),
+                                    result,
+                                )
+                            # Resuming without process restart finishes cleanly.
+                            finished = self._anchored_call(root, out_rid, transport)
+                            self.assertEqual(
+                                (finished["status"], finished["commit_state"]),
+                                ("completed", "committed"),
+                                finished,
+                            )
+                            self.assertFalse((root / gg_lock.ACTIVE_NAME).exists())
+
+    def test_corrupted_completed_receipt_on_active_resume_is_indeterminate(self) -> None:
+        # I-01 r1 across both POSIX worker and Windows-pin stand-in paths:
+        # active recovery left after 30-completed whose receipt is tampered
+        # to (a) ID-only dict, (b) JSON array [], or (c) deep JSON must
+        # report blocked/indeterminate and preserve all on-disk evidence.
+        cases = (
+            ("ids_only_dict", "commit_state_unverifiable:stage_schema"),
+            ("json_array", "commit_state_unverifiable:stage_schema"),
+            ("deep_json", "commit_state_unverifiable:stage_receipt_unreadable"),
+        )
+        for transport in self.transports:
+            for kind, expected_reason in cases:
+                with self.subTest(
+                    transport=transport, kind=kind,
+                ), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    (root / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                    with self._workspace_identities(transport, root):
+                        if transport == "posix":
+                            argv = (
+                                "-I", "-X", "utf8", "-c", _POST_COMMIT_FAULT_WORKER,
+                                str(SCRIPTS), "verifiable",
+                            )
+                            with patch.object(gg_lock, "_ANCHOR_CHILD_ARGV", argv):
+                                first = self._anchored_call(root, None, transport)
+                        else:
+                            def post_fault(stage):
+                                if stage == "after_30-completed":
+                                    raise OSError("injected post-commit io error")
+
+                            with patch.object(gg_lock, "_FAULT", post_fault):
+                                first = self._anchored_call(root, None, transport)
+
+                        self.assertEqual(
+                            (first["status"], first["commit_state"]),
+                            ("blocked", "committed_cleanup_pending"),
+                            first,
+                        )
+                        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                        rid = first["recovery_id"]
+                        rdir = root / gg_lock.RECOVERY_DIR / rid
+                        active = root / gg_lock.ACTIVE_NAME
+                        completed_path = rdir / "30-completed.json"
+                        orig = json.loads(completed_path.read_bytes())
+
+                        if kind == "ids_only_dict":
+                            corrupted = json.dumps({
+                                "recovery_id": orig["recovery_id"],
+                                "current_workspace_id": orig["current_workspace_id"],
+                            }).encode("utf-8")
+                        elif kind == "json_array":
+                            corrupted = b"[]"
+                        else:
+                            depth = 1_000_000
+                            corrupted = b"[" * depth + b"0" + b"]" * depth
+                        completed_path.write_bytes(corrupted)
+                        before = snapshot(root)
+
+                        resumed = self._anchored_call(root, rid, transport)
+                        self.assertEqual(
+                            (resumed["status"], resumed["commit_state"], resumed["reason"]),
+                            ("blocked", "indeterminate", expected_reason),
+                            resumed,
+                        )
+                        self.assertEqual(resumed["recovery_id"], rid)
+                        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                        self.assertIn(str(rdir), resumed["preserved_paths"])
+                        self.assertIn(str(active), resumed["preserved_paths"])
+                        self.assertEqual(snapshot(root), before)
+
+    def test_windows_pin_in_process_resume_after_quarantine_failure(self) -> None:
+        # I-02: Windows-pin runs recovery in-process; failing at stage 10 must
+        # release the guard while keeping disk records so same-process resume works.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+            (root / ".gg-lock").mkdir()
+            (root / ".gg-lock" / "legacy.txt").write_bytes(b"old lock")
+            with self._workspace_identities("windows-pin", root):
+                orig_rename = gg_fs.rename_noreplace
+
+                def fail_quarantine(src, dst, **kw):
+                    if Path(dst).name == "original-lock":
+                        return gg_fs.FsWriteResult(
+                            "not_installed", "permission_denied", dst,
+                            preserved_paths=[str(src)],
+                        )
+                    return orig_rename(src, dst, **kw)
+
+                with patch.object(gg_fs, "rename_noreplace", side_effect=fail_quarantine):
+                    first = self._anchored_call(root, None, "windows-pin")
+
+                self.assertEqual(
+                    (first["status"], first["reason"], first["commit_state"]),
+                    ("blocked", "quarantine_failed:permission_denied", "not_committed"),
+                )
+                rid = first["recovery_id"]
+                rdir = root / gg_lock.RECOVERY_DIR / rid
+                self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                self.assertTrue((root / gg_lock.ACTIVE_NAME).exists())
+                self.assertTrue((rdir / "claim.json").exists())
+                self.assertTrue((rdir / "00-prepared.json").exists())
+                self.assertTrue((rdir / "guard").exists())
+
+                # No process restart, no _kill_recovery_caps(): resume in-process.
+                resumed = self._anchored_call(root, rid, "windows-pin")
+                self.assertEqual(
+                    (resumed["status"], resumed["reason"], resumed["commit_state"]),
+                    ("completed", None, "committed"),
+                    resumed,
+                )
+                self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                self.assertFalse((root / gg_lock.ACTIVE_NAME).exists())
+                self.assertEqual((rdir / "original-lock" / "legacy.txt").read_bytes(), b"old lock")

@@ -1896,7 +1896,8 @@ def _recovery_new(root):
     rid = str(uuid.uuid4())
     rdir = Path(root) / RECOVERY_DIR / rid
     active = Path(root) / ACTIVE_NAME
-    preserved = []
+    rfd = None
+    rec_cap = None
     try:
         if _active_present(root):
             raise LockError("busy", "recovery_active_exists")
@@ -1961,8 +1962,16 @@ def _recovery_new(root):
         _run_fault("after_active")
         # Hold the recovery guard for the rest of the operation.
         try:
-            rfd = _PORT.open_guard(rdir / GUARD_NAME)
-            _PORT.lock(rfd)
+            fd = _PORT.open_guard(rdir / GUARD_NAME)
+            try:
+                _PORT.lock(fd)
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            rfd = fd
         except LockError:
             raise
         except OSError as error:
@@ -1979,53 +1988,111 @@ def _recovery_new(root):
         rec_cap.active_identity = active_res["identity"]
         rec_cap.released = False
         rec_cap._fd = rfd
+        rfd = None
         _RECOVERY_CAPS[id(rec_cap)] = rec_cap
         _recovery_stages(root, rid, rdir, rec_cap, ctx, "00-prepared")
         return _finish_cleanup_result(root, rid, rdir, rec_cap, ctx)
     except LockError as error:
-        preserved = _preserved(root, rdir, active)
-        committed = _commit_point_verified(root, rdir)
-        if committed is True:
-            return _recovery_result(
-                rid, "blocked", "committed_cleanup_pending",
-                error.reason, preserved_paths=preserved,
-            )
-        if committed is None:
-            return _recovery_result(
-                rid, "blocked", "indeterminate",
-                "commit_state_unverifiable:%s" % error.reason,
-                preserved_paths=preserved,
-            )
-        return _recovery_result(
-            rid, "blocked", "not_committed", error.reason,
-            preserved_paths=preserved,
-        )
+        return _recovery_error_result(root, rid, rdir, active, error.reason)
     except (OSError, gg_fs.FsError) as error:
-        preserved = _preserved(root, rdir, active)
+        reason = getattr(error, "reason", None) or ("os_error:%s" % error)
+        return _recovery_error_result(root, rid, rdir, active, reason)
+    finally:
+        _release_recovery_cap(rec_cap, rfd)
+
+
+def _release_guard_fd_best_effort(fd):
+    try:
+        _PORT.unlock(fd)
+    except Exception:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _release_recovery_cap(rec_cap, rfd=None):
+    """Release only the guard handles owned by this recovery call.
+
+    Leaves on-disk recovery evidence and any other call's guard
+    registrations untouched. Idempotent after normal cleanup has already
+    cleared the descriptors.
+    """
+    if rec_cap is not None:
+        for fd_attr in ("_new_fd", "_fd"):
+            fd = getattr(rec_cap, fd_attr)
+            if fd is not None:
+                setattr(rec_cap, fd_attr, None)
+                _release_guard_fd_best_effort(fd)
+        rec_cap.released = True
+        _RECOVERY_CAPS.pop(id(rec_cap), None)
+    if rfd is not None:
+        _release_guard_fd_best_effort(rfd)
+
+
+def _recovery_error_result(root, rid, rdir, active, reason):
+    preserved = _preserved(root, rdir, active)
+    committed = _commit_point_verified(root, rdir)
+    if committed is True:
         return _recovery_result(
-            rid, "blocked", "not_committed",
-            getattr(error, "reason", "os_error:%s" % error),
+            rid, "blocked", "committed_cleanup_pending",
+            reason, preserved_paths=preserved,
+        )
+    if committed is None:
+        return _recovery_result(
+            rid, "blocked", "indeterminate",
+            "commit_state_unverifiable:%s" % reason,
             preserved_paths=preserved,
         )
+    return _recovery_result(
+        rid, "blocked", "not_committed", reason,
+        preserved_paths=preserved,
+    )
 
 
 def _commit_point_verified(root, rdir):
-    """True: valid 30-completed + matching new control. False: clearly
-    pre-commit. None: cannot determine."""
+    """True: valid claim-anchored 30-completed + matching new control.
+    False: clearly pre-commit. None: cannot determine."""
+    rdir = Path(rdir)
     try:
-        rdir = Path(rdir)
-        receipt, _sha = _read_stage(rdir, "30-completed")
-        status, _detail = _inspect(root)
-        proto = status["protocol"] or {}
-        ok = (
-            status["structure"] == "ready"
-            and proto.get("recovery_id") == receipt.get("recovery_id")
-            and proto.get("workspace_id")
-            == receipt.get("current_workspace_id")
-        )
-        return True if ok else None
-    except (OSError, ValueError, gg_fs.FsError, LockError):
+        (rdir / "30-completed.json").lstat()
+    except FileNotFoundError:
         return False
+    except OSError:
+        return None
+    try:
+        claim, claim_sha = _read_stage(rdir, "claim")
+        if (
+            not isinstance(claim, dict)
+            or claim.get("schema") != CLAIM_SCHEMA
+            or not isinstance(claim.get("recovery_id"), str)
+            or claim.get("recovery_id") != rdir.name
+        ):
+            return None
+        receipts, last = _validate_chain(root, rdir, claim, claim_sha)
+    except (
+        OSError, ValueError, gg_fs.FsError, LockError,
+        KeyError, TypeError, RecursionError,
+    ):
+        return None
+    if last != "30-completed":
+        return None
+    receipt, _sha = receipts["30-completed"]
+    try:
+        status, _detail = _inspect(root)
+    except (OSError, ValueError, gg_fs.FsError, LockError):
+        return None
+    proto = status["protocol"] or {}
+    ok = (
+        status["structure"] == "ready"
+        and isinstance(receipt.get("recovery_id"), str)
+        and proto.get("recovery_id") == receipt.get("recovery_id")
+        and isinstance(receipt.get("current_workspace_id"), str)
+        and proto.get("workspace_id")
+        == receipt.get("current_workspace_id")
+    )
+    return True if ok else None
 
 
 def _validate_chain(root, rdir, claim, claim_sha256):
@@ -2039,8 +2106,10 @@ def _validate_chain(root, rdir, claim, claim_sha256):
             break
         try:
             receipt, sha = _read_stage(rdir, stage)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             raise LockError("damaged", "stage_receipt_unreadable")
+        if not isinstance(receipt, dict):
+            raise LockError("damaged", "stage_schema")
         if receipt.get("schema") != STAGE_SCHEMA:
             raise LockError("damaged", "stage_schema")
         if receipt.get("recovery_id") != claim["recovery_id"]:
@@ -2082,6 +2151,8 @@ def _recovery_resume(root, resume_id, *, expected_identity=None):
     root = Path(root)
     rdir = Path(root) / RECOVERY_DIR / resume_id
     active = Path(root) / ACTIVE_NAME
+    rfd = None
+    rec_cap = None
     try:
         if not _active_present(root):
             if expected_identity is not None:
@@ -2131,8 +2202,16 @@ def _recovery_resume(root, resume_id, *, expected_identity=None):
                 rguard_id, claim["recovery_guard_identity"]):
             raise LockError("blocked", "recovery_guard_mismatch")
         try:
-            rfd = _PORT.open_guard(rdir / GUARD_NAME)
-            _PORT.lock(rfd)
+            fd = _PORT.open_guard(rdir / GUARD_NAME)
+            try:
+                _PORT.lock(fd)
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            rfd = fd
         except LockError as error:
             raise LockError("blocked", "recovery_guard_%s" % error.reason)
         except OSError as error:
@@ -2167,6 +2246,7 @@ def _recovery_resume(root, resume_id, *, expected_identity=None):
         rec_cap.active_identity = active_id
         rec_cap.released = False
         rec_cap._fd = rfd
+        rfd = None
         _RECOVERY_CAPS[id(rec_cap)] = rec_cap
         # Determine real progress — receipts alone never prove a step.
         start = _resume_start(root, rdir, receipts, last, ctx)
@@ -2180,30 +2260,14 @@ def _recovery_resume(root, resume_id, *, expected_identity=None):
         _recovery_stages(root, resume_id, rdir, rec_cap, ctx, start)
         return _finish_cleanup_result(root, resume_id, rdir, rec_cap, ctx)
     except LockError as error:
-        preserved = _preserved(root, rdir, active)
-        committed = _commit_point_verified(root, rdir)
-        if committed is True:
-            return _recovery_result(
-                resume_id, "blocked", "committed_cleanup_pending",
-                error.reason, preserved_paths=preserved,
-            )
-        if committed is None:
-            return _recovery_result(
-                resume_id, "blocked", "indeterminate",
-                "commit_state_unverifiable:%s" % error.reason,
-                preserved_paths=preserved,
-            )
-        return _recovery_result(
-            resume_id, "blocked", "not_committed", error.reason,
-            preserved_paths=preserved,
+        return _recovery_error_result(
+            root, resume_id, rdir, active, error.reason
         )
     except (OSError, gg_fs.FsError) as error:
-        preserved = _preserved(root, rdir, active)
-        return _recovery_result(
-            resume_id, "blocked", "not_committed",
-            getattr(error, "reason", "os_error:%s" % error),
-            preserved_paths=preserved,
-        )
+        reason = getattr(error, "reason", None) or ("os_error:%s" % error)
+        return _recovery_error_result(root, resume_id, rdir, active, reason)
+    finally:
+        _release_recovery_cap(rec_cap, rfd)
 
 
 def _anchored_completed_replay(rdir, resume_id, expected_identity):

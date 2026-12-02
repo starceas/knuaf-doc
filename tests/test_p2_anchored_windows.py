@@ -62,6 +62,46 @@ class WindowsPreflight(unittest.TestCase):
                     self.assertEqual(outcome(upgrade(root, expected, **kwargs)), ("blocked", reason, "not_committed"))
                     self.assertEqual(snapshot(root), before)
 
+    def test_directory_close_attempts_all_handles_and_raises_first_error(self):  # R-01
+        fake_path = Path("C:/work/project")
+        first_err = OSError("close failed on leaf handle")
+        second_err = OSError("close failed on parent handle")
+        closed = []
+
+        def fake_close(handle):
+            closed.append(handle)
+            if handle == 103:
+                raise first_err
+            if handle == 102:
+                raise second_err
+
+        with patch.object(win, "_absolute", return_value=fake_path), \
+                patch.object(win, "_open", side_effect=[101, 102, 103]), \
+                patch.object(win, "_close", side_effect=fake_close):
+            with self.assertRaises(OSError) as cm:
+                with win.Directory(fake_path) as pin:
+                    self.assertEqual(pin.handles, [101, 102, 103])
+        self.assertIs(cm.exception, first_err)
+        self.assertEqual(closed, [103, 102, 101])
+        self.assertEqual(pin.handles, [])
+
+        # Init failure mid-chain also closes every opened handle and reports the first close error.
+        init_close_err = OSError("close failed during init rollback")
+        init_closed = []
+
+        def fake_init_close(handle):
+            init_closed.append(handle)
+            if handle == 202:
+                raise init_close_err
+
+        with patch.object(win, "_absolute", return_value=fake_path), \
+                patch.object(win, "_open", side_effect=[201, 202, FileNotFoundError("missing leaf")]), \
+                patch.object(win, "_close", side_effect=fake_init_close):
+            with self.assertRaises(OSError) as init_cm:
+                win.Directory(fake_path)
+        self.assertIs(init_cm.exception, init_close_err)
+        self.assertEqual(init_closed, [202, 201])
+
 
 @unittest.skipUnless(sys.platform == "win32", "native Windows filesystem")
 class WindowsPin(unittest.TestCase):

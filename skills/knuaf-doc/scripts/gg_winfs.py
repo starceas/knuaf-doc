@@ -193,8 +193,16 @@ class Directory:
             raise
 
     def close(self):
+        first_error = None
         while self.handles:
-            _close(self.handles.pop())
+            handle = self.handles.pop()
+            try:
+                _close(handle)
+            except BaseException as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
 
     def __enter__(self):
         return self
