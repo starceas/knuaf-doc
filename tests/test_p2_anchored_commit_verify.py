@@ -1,6 +1,7 @@
 """PR-2c: commit-point identity/protocol verification and Windows-pin RecursionError wrapping."""
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -591,6 +592,307 @@ class AnchoredCommitVerifyCase(unittest.TestCase):
                         if transport == "windows-pin":
                             self.assertEqual(pin_events, ["enter", "exit"])
                         self.assertEqual(snapshot(root), before)
+
+    # --- Fix r1: foreign not_committed requires positive live-protocol evidence ---
+
+    def _move_completed_foreign_record(self, base: Path, name: str) -> tuple[Path, Path, str]:
+        source = base / f"{name}-source"
+        target = base / f"{name}-target"
+        source.mkdir()
+        target.mkdir()
+        (source / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+        (target / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+        completed = gg_lock.upgrade_offline(source, offline_confirmed=True)
+        self.assertEqual(completed["status"], "completed", completed)
+        rid = completed["recovery_id"]
+        (source / gg_lock.LOCK_DIR).rename(target / gg_lock.LOCK_DIR)
+        (target / gg_lock.RECOVERY_DIR).mkdir(exist_ok=True)
+        (source / gg_lock.RECOVERY_DIR / rid).rename(target / gg_lock.RECOVERY_DIR / rid)
+        return source, target, rid
+
+    def test_same_workspace_post_30_contradictory_claim_and_missing_protocol_is_indeterminate(self) -> None:
+        # Astra r1 Finding 1: on the same workspace after 30-completed.json,
+        # if claim.json is tampered to another valid directory (with rechained
+        # receipts) and .gg-lock/protocol.json is missing/corrupt (or .gg-lock
+        # is absent), resume hits claim_mismatch and must close as
+        # blocked/indeterminate while preserving evidence — never not_committed.
+        proto_modes = ("protocol_missing", "protocol_corrupt", "lock_dir_missing")
+        all_paths = (*self.transports, "none")
+        for transport in all_paths:
+            for proto_mode in proto_modes:
+                with self.subTest(
+                    transport=transport, proto_mode=proto_mode,
+                ), tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp).resolve()
+                    root = base / "ws"
+                    other = base / "other"
+                    root.mkdir()
+                    other.mkdir()
+                    with self._workspace_identities(transport, root, other):
+                        rid = self._make_post_30_workspace(root)
+                        rdir = root / gg_lock.RECOVERY_DIR / rid
+                        claim_path = rdir / "claim.json"
+                        claim = json.loads(claim_path.read_bytes())
+                        claim["root_identity"] = gg_fs.identity(other, kind="directory")
+                        claim_bytes = gg_fs.canonical_json_bytes(claim)
+                        claim_path.write_bytes(claim_bytes)
+                        rechain_receipts(rdir, gg_fs.sha256_bytes(claim_bytes))
+
+                        lockdir = root / gg_lock.LOCK_DIR
+                        proto_path = lockdir / gg_lock.PROTOCOL_NAME
+                        if proto_mode == "protocol_missing":
+                            proto_path.unlink()
+                        elif proto_mode == "protocol_corrupt":
+                            proto_path.write_bytes(b"{corrupt-protocol")
+                        else:
+                            lockdir.rename(base / "removed-lock")
+
+                        before = snapshot(root)
+                        try:
+                            if transport == "none":
+                                result = gg_lock.upgrade_offline(
+                                    root, offline_confirmed=True, resume_id=rid,
+                                )
+                            else:
+                                result = self._anchored_call(root, rid, transport)
+                        finally:
+                            _kill_recovery_caps()
+
+                        self.assertEqual(
+                            (result["status"], result["commit_state"], result["reason"]),
+                            ("blocked", "indeterminate", "commit_state_unverifiable:claim_mismatch"),
+                            result,
+                        )
+                        self.assertEqual(result["recovery_id"], rid)
+                        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                        self.assertIn(str(rdir), result["preserved_paths"])
+                        self.assertIn(str(root / gg_lock.ACTIVE_NAME), result["preserved_paths"])
+                        self.assertEqual(snapshot(root), before)
+
+    def test_commit_point_verified_foreign_requires_positive_evidence(self) -> None:
+        # Foreign-record False (not_committed) requires positive evidence from
+        # live .gg-lock/protocol.json matching both claim and 30-completed.json;
+        # missing, corrupt, conflicting, or guard-damaged control closes as None.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+
+            # 1. protocol.json missing -> None (indeterminate).
+            with self.subTest(check="foreign_protocol_missing"):
+                _source, target, rid = self._move_completed_foreign_record(base, "missing")
+                rdir = target / gg_lock.RECOVERY_DIR / rid
+                (target / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME).unlink()
+                self.assertIsNone(gg_lock._commit_point_verified(target, rdir))
+
+            # 2. protocol.json corrupt -> None (indeterminate).
+            with self.subTest(check="foreign_protocol_corrupt"):
+                _source, target, rid = self._move_completed_foreign_record(base, "corrupt")
+                rdir = target / gg_lock.RECOVERY_DIR / rid
+                (target / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME).write_bytes(b"{corrupt")
+                self.assertIsNone(gg_lock._commit_point_verified(target, rdir))
+
+            # 3. protocol.json names a third directory (neither target nor claim.root_identity) -> None.
+            with self.subTest(check="foreign_protocol_third_root"):
+                _source, target, rid = self._move_completed_foreign_record(base, "third")
+                third = base / "third-dir"
+                third.mkdir()
+                rdir = target / gg_lock.RECOVERY_DIR / rid
+                proto_path = target / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME
+                proto = json.loads(proto_path.read_bytes())
+                proto["root_identity"] = gg_fs.identity(third, kind="directory")
+                proto_bytes = gg_fs.canonical_json_bytes(proto)
+                proto_path.write_bytes(proto_bytes)
+                new_proto_sha = gg_fs.sha256_bytes(proto_bytes)
+                claim_sha = gg_fs.sha256_bytes((rdir / "claim.json").read_bytes())
+                rechain_receipts(
+                    rdir,
+                    claim_sha,
+                    {
+                        "20-installed": {
+                            "installed_protocol_sha256": new_proto_sha,
+                            "current_protocol_sha256": new_proto_sha,
+                        },
+                        "30-completed": {
+                            "installed_protocol_sha256": new_proto_sha,
+                            "current_protocol_sha256": new_proto_sha,
+                        },
+                    },
+                )
+                self.assertIsNone(gg_lock._commit_point_verified(target, rdir))
+
+            # 4. protocol.json recovery_id differs from receipt recovery_id -> None.
+            with self.subTest(check="foreign_protocol_recovery_id_mismatch"):
+                _source, target, rid = self._move_completed_foreign_record(base, "rid")
+                rdir = target / gg_lock.RECOVERY_DIR / rid
+                proto_path = target / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME
+                proto = json.loads(proto_path.read_bytes())
+                proto["recovery_id"] = str(uuid.uuid4())
+                proto_bytes = gg_fs.canonical_json_bytes(proto)
+                proto_path.write_bytes(proto_bytes)
+                new_proto_sha = gg_fs.sha256_bytes(proto_bytes)
+                claim_sha = gg_fs.sha256_bytes((rdir / "claim.json").read_bytes())
+                rechain_receipts(
+                    rdir,
+                    claim_sha,
+                    {
+                        "20-installed": {
+                            "installed_protocol_sha256": new_proto_sha,
+                            "current_protocol_sha256": new_proto_sha,
+                        },
+                        "30-completed": {
+                            "installed_protocol_sha256": new_proto_sha,
+                            "current_protocol_sha256": new_proto_sha,
+                        },
+                    },
+                )
+                self.assertIsNone(gg_lock._commit_point_verified(target, rdir))
+
+            # 5. protocol.json workspace_id differs from receipt current_workspace_id -> None.
+            with self.subTest(check="foreign_protocol_workspace_id_mismatch"):
+                _source, target, rid = self._move_completed_foreign_record(base, "wsid")
+                rdir = target / gg_lock.RECOVERY_DIR / rid
+                proto_path = target / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME
+                proto = json.loads(proto_path.read_bytes())
+                proto["workspace_id"] = str(uuid.uuid4())
+                proto_bytes = gg_fs.canonical_json_bytes(proto)
+                proto_path.write_bytes(proto_bytes)
+                new_proto_sha = gg_fs.sha256_bytes(proto_bytes)
+                claim_sha = gg_fs.sha256_bytes((rdir / "claim.json").read_bytes())
+                rechain_receipts(
+                    rdir,
+                    claim_sha,
+                    {
+                        "20-installed": {
+                            "installed_protocol_sha256": new_proto_sha,
+                            "current_protocol_sha256": new_proto_sha,
+                        },
+                        "30-completed": {
+                            "installed_protocol_sha256": new_proto_sha,
+                            "current_protocol_sha256": new_proto_sha,
+                        },
+                    },
+                )
+                self.assertIsNone(gg_lock._commit_point_verified(target, rdir))
+
+            # 6. protocol.json bytes do not match current_protocol_sha256 -> None.
+            with self.subTest(check="foreign_protocol_sha256_bytes_mismatch"):
+                _source, target, rid = self._move_completed_foreign_record(base, "bytes")
+                rdir = target / gg_lock.RECOVERY_DIR / rid
+                proto_path = target / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME
+                proto = json.loads(proto_path.read_bytes())
+                non_canonical = json.dumps(proto, indent=2).encode("utf-8")
+                self.assertNotEqual(non_canonical, proto_path.read_bytes())
+                proto_path.write_bytes(non_canonical)
+                self.assertIsNone(gg_lock._commit_point_verified(target, rdir))
+
+            # 7. Moved foreign .gg-lock with replaced guard (guard_replaced) -> None.
+            with self.subTest(check="foreign_guard_replaced"):
+                _source, target, rid = self._move_completed_foreign_record(base, "guard")
+                rdir = target / gg_lock.RECOVERY_DIR / rid
+                guard_path = target / gg_lock.LOCK_DIR / gg_lock.GUARD_NAME
+                old_guard_id = gg_fs.identity(guard_path, kind="file")
+                guard_path.rename(base / "old-foreign-guard-keep")
+                guard_path.write_bytes(b"\x00")
+                new_guard_id = gg_fs.identity(guard_path, kind="file")
+                self.assertFalse(gg_fs.same_identity(old_guard_id, new_guard_id))
+                self.assertIsNone(gg_lock._commit_point_verified(target, rdir))
+
+            # 8. Positive control: intact copied foreign control + recovery
+            #    (directory_identity_mismatch from relocation copy) -> False.
+            with self.subTest(check="foreign_copied_relocation_is_not_committed"):
+                source = base / "copy-source"
+                target = base / "copy-target"
+                source.mkdir()
+                target.mkdir()
+                (source / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                (target / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                completed = gg_lock.upgrade_offline(source, offline_confirmed=True)
+                self.assertEqual(completed["status"], "completed", completed)
+                rid = completed["recovery_id"]
+                shutil.copytree(source / gg_lock.LOCK_DIR, target / gg_lock.LOCK_DIR)
+                shutil.copytree(
+                    source / gg_lock.RECOVERY_DIR / rid,
+                    target / gg_lock.RECOVERY_DIR / rid,
+                )
+                inspected = gg_lock.inspect_lock(target)
+                self.assertEqual(
+                    (inspected["structure"], inspected["reason"]),
+                    ("damaged", "directory_identity_mismatch"),
+                    inspected,
+                )
+                self.assertTrue(inspected["relocation_candidate"])
+                self.assertIs(
+                    gg_lock._commit_point_verified(target, target / gg_lock.RECOVERY_DIR / rid),
+                    False,
+                )
+
+    def test_identity_shape_unification_preserves_anchor_input_platform_restriction(self) -> None:
+        # Advisory 1: unified _valid_identity_shape enforces shared JSON
+        # identity rules (rejecting bool, negative device, zero inode; allowing
+        # 64-bit Windows inodes) while _anchor_input_reason keeps its
+        # current-platform restriction and exact rejection reasons.
+        valid_win64 = {
+            "platform": "win32",
+            "kind": "directory",
+            "device": 0,
+            "inode": (1 << 63) - 1,
+        }
+        for platform in ("darwin", "linux", "win32"):
+            ident = dict(valid_win64, platform=platform)
+            self.assertTrue(gg_lock._valid_identity_shape(ident, "directory"))
+            self.assertFalse(gg_lock._valid_identity_shape(ident, "file"))
+        for bad in (
+            None,
+            {},
+            dict(valid_win64, platform="freebsd"),
+            dict(valid_win64, device=True),
+            dict(valid_win64, device=False),
+            dict(valid_win64, device=-1),
+            dict(valid_win64, inode=True),
+            dict(valid_win64, inode=0),
+            dict(valid_win64, inode=-5),
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(gg_lock._valid_identity_shape(bad, "directory"))
+
+        current = dict(valid_win64, platform=sys.platform)
+        other_platform = "linux" if sys.platform != "linux" else "darwin"
+        self.assertIsNone(gg_lock._anchor_input_reason(current, None))
+        self.assertEqual(
+            gg_lock._anchor_input_reason(dict(current, platform=other_platform), None),
+            "target_changed",
+        )
+        self.assertEqual(
+            gg_lock._anchor_input_reason(dict(current, inode=True), None),
+            "target_changed",
+        )
+        self.assertEqual(
+            gg_lock._anchor_input_reason(current, "not-a-uuid"),
+            "recovery_id_invalid",
+        )
+        with patch.object(gg_lock, "sys", SimpleNamespace(platform="win32")):
+            self.assertIsNone(gg_lock._anchor_input_reason(valid_win64, None))
+            self.assertEqual(
+                gg_lock._anchor_input_reason(dict(valid_win64, platform="darwin"), None),
+                "target_changed",
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = Path(tmp) / "guard"
+            guard.write_bytes(b"\x00")
+            live_guard = gg_fs.identity(guard, kind="file")
+            other_dev = live_guard["device"] + 1
+            proto_good = {
+                "schema": gg_lock.PROTOCOL_SCHEMA,
+                "protocol": 2,
+                "workspace_id": str(uuid.uuid4()),
+                "root_identity": {"platform": "darwin", "kind": "directory", "device": other_dev, "inode": 10},
+                "directory_identity": {"platform": "darwin", "kind": "directory", "device": other_dev, "inode": 11},
+                "guard_identity": {"platform": "darwin", "kind": "file", "device": other_dev, "inode": 12},
+            }
+            live_root = {"platform": "darwin", "kind": "directory", "device": other_dev + 1, "inode": 20}
+            live_dir = {"platform": "darwin", "kind": "directory", "device": other_dev + 1, "inode": 21}
+            self.assertTrue(gg_lock._relocation_candidate(proto_good, live_root, live_dir, guard))
+            proto_bad = dict(proto_good, root_identity=dict(proto_good["root_identity"], inode=True))
+            self.assertFalse(gg_lock._relocation_candidate(proto_bad, live_root, live_dir, guard))
 
 
 if __name__ == "__main__":
