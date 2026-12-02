@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -893,6 +894,294 @@ class AnchoredCommitVerifyCase(unittest.TestCase):
             self.assertTrue(gg_lock._relocation_candidate(proto_good, live_root, live_dir, guard))
             proto_bad = dict(proto_good, root_identity=dict(proto_good["root_identity"], inode=True))
             self.assertFalse(gg_lock._relocation_candidate(proto_bad, live_root, live_dir, guard))
+
+    # --- Fix r2: copied foreign control branch requires live non-empty regular guard ---
+
+    @staticmethod
+    def _snapshot_nofollow(root: Path) -> dict[Path, object]:
+        entries: dict[Path, object] = {}
+        for p in root.rglob("*"):
+            rel = p.relative_to(root)
+            if p.is_symlink():
+                entries[rel] = ("symlink", os.readlink(p))
+            elif p.is_dir():
+                entries[rel] = None
+            else:
+                entries[rel] = p.read_bytes()
+        return entries
+
+    def _copy_completed_foreign_record(self, base: Path, name: str) -> tuple[Path, Path, str]:
+        source = base / f"{name}-source"
+        target = base / f"{name}-target"
+        source.mkdir()
+        target.mkdir()
+        (source / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+        (target / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+        completed = gg_lock.upgrade_offline(source, offline_confirmed=True)
+        self.assertEqual(completed["status"], "completed", completed)
+        rid = completed["recovery_id"]
+        shutil.copytree(source / gg_lock.LOCK_DIR, target / gg_lock.LOCK_DIR)
+        shutil.copytree(
+            source / gg_lock.RECOVERY_DIR / rid,
+            target / gg_lock.RECOVERY_DIR / rid,
+        )
+        return source, target, rid
+
+    @contextmanager
+    def _apply_copied_guard_mode(self, base: Path, target: Path, guard_mode: str):
+        guard_path = target / gg_lock.LOCK_DIR / gg_lock.GUARD_NAME
+        if guard_mode == "intact":
+            yield
+            return
+        if guard_mode == "missing":
+            guard_path.unlink()
+            yield
+            return
+        if guard_mode == "truncated":
+            guard_path.write_bytes(b"")
+            yield
+            return
+        if guard_mode == "directory":
+            guard_path.unlink()
+            guard_path.mkdir()
+            yield
+            return
+        if guard_mode == "symlink":
+            outside = base / f"outside-guard-{uuid.uuid4().hex}"
+            outside.write_bytes(b"x")
+            guard_path.unlink()
+            try:
+                os.symlink(outside, guard_path)
+            except (OSError, NotImplementedError):
+                real_lstat = os.lstat
+
+                def fake_symlink_lstat(path, *args, **kwargs):
+                    try:
+                        same = Path(os.fsdecode(path)) == guard_path
+                    except TypeError:
+                        same = False
+                    if same:
+                        return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_size=1)
+                    return real_lstat(path, *args, **kwargs)
+
+                with patch.object(os, "lstat", side_effect=fake_symlink_lstat):
+                    yield
+                return
+            yield
+            return
+        if guard_mode == "lstat_error":
+            real_lstat = os.lstat
+
+            def fake_lstat_error(path, *args, **kwargs):
+                try:
+                    same = Path(os.fsdecode(path)) == guard_path
+                except TypeError:
+                    same = False
+                if same:
+                    raise PermissionError("simulated guard lstat denied")
+                return real_lstat(path, *args, **kwargs)
+
+            with patch.object(os, "lstat", side_effect=fake_lstat_error):
+                yield
+            return
+        raise AssertionError(f"unexpected guard_mode: {guard_mode}")
+
+    def test_copied_foreign_control_requires_live_nonempty_regular_guard(self) -> None:
+        # Astra r2 Finding 1 / Carbon r3 Advisory 1: in the copied-control
+        # (directory_identity_mismatch) branch, matching JSON identities alone
+        # must not return False (not_committed); the live .gg-lock/guard must
+        # be a non-empty regular file checked via lstat (no symlink following,
+        # no original inode match required).
+        cases = (
+            ("intact", False, True),
+            ("missing", None, False),
+            ("truncated", None, False),
+            ("symlink", None, False),
+            ("directory", None, False),
+            ("lstat_error", None, False),
+        )
+        for guard_mode, expected_verified, expected_reloc in cases:
+            with self.subTest(guard_mode=guard_mode), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                _source, target, rid = self._copy_completed_foreign_record(base, guard_mode)
+                rdir = target / gg_lock.RECOVERY_DIR / rid
+                guard_path = target / gg_lock.LOCK_DIR / gg_lock.GUARD_NAME
+                proto = json.loads((target / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME).read_bytes())
+
+                if guard_mode == "intact":
+                    # Copied guard has a new inode; original inode match is not required.
+                    copied_guard_id = gg_fs.identity(guard_path, kind="file")
+                    self.assertFalse(
+                        gg_fs.same_identity(copied_guard_id, proto["guard_identity"]),
+                    )
+
+                with self._apply_copied_guard_mode(base, target, guard_mode):
+                    inspected = gg_lock.inspect_lock(target)
+                    self.assertEqual(
+                        (inspected["structure"], inspected["reason"]),
+                        ("damaged", "directory_identity_mismatch"),
+                        inspected,
+                    )
+                    self.assertIs(inspected["relocation_candidate"], expected_reloc)
+                    self.assertIs(gg_lock._commit_point_verified(target, rdir), expected_verified)
+
+                    if guard_mode == "intact":
+                        # Active marker suppresses the relocation diagnostic flag while
+                        # intact copied control still verifies as False (not_committed).
+                        (target / gg_lock.ACTIVE_NAME).write_bytes(b"{corrupt-active")
+                        inspected_active = gg_lock.inspect_lock(target)
+                        self.assertEqual(
+                            (inspected_active["structure"], inspected_active["reason"]),
+                            ("damaged", "directory_identity_mismatch"),
+                            inspected_active,
+                        )
+                        self.assertFalse(inspected_active["relocation_candidate"])
+                        self.assertIs(gg_lock._commit_point_verified(target, rdir), False)
+
+    def test_copied_foreign_guard_damage_in_public_resume_is_indeterminate(self) -> None:
+        # Side-by-side on the same copied fixture through public/anchored resume
+        # error paths: intact copied guard closes as blocked/not_committed while
+        # missing, truncated (0-byte), or symlink guard closes as
+        # blocked/indeterminate with all evidence untouched.
+        guard_modes = ("intact", "missing", "truncated", "symlink")
+        all_paths = (*self.transports, "none")
+
+        # 1. Target holds its own active marker (recovery_id_mismatch) across
+        #    all transports plus public upgrade_offline (none).
+        for transport in all_paths:
+            for guard_mode in guard_modes:
+                with self.subTest(
+                    scenario="other_active", transport=transport, guard_mode=guard_mode,
+                ), tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp).resolve()
+                    source = base / "source"
+                    target = base / "target"
+                    source.mkdir()
+                    target.mkdir()
+                    (source / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                    (target / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                    with self._workspace_identities(transport, source, target):
+                        completed = gg_lock.upgrade_offline(source, offline_confirmed=True)
+                        self.assertEqual(completed["status"], "completed", completed)
+                        rid_foreign = completed["recovery_id"]
+
+                        rid_target = self._interrupted_at_active(target)
+                        self.assertNotEqual(rid_target, rid_foreign)
+
+                        shutil.copytree(source / gg_lock.LOCK_DIR, target / gg_lock.LOCK_DIR)
+                        shutil.copytree(
+                            source / gg_lock.RECOVERY_DIR / rid_foreign,
+                            target / gg_lock.RECOVERY_DIR / rid_foreign,
+                        )
+                        rdir = target / gg_lock.RECOVERY_DIR / rid_foreign
+                        proto = json.loads(
+                            (target / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME).read_bytes()
+                        )
+                        if guard_mode == "intact":
+                            copied_guard_id = gg_fs.identity(
+                                target / gg_lock.LOCK_DIR / gg_lock.GUARD_NAME, kind="file",
+                            )
+                            self.assertFalse(
+                                gg_fs.same_identity(copied_guard_id, proto["guard_identity"]),
+                            )
+
+                        with self._apply_copied_guard_mode(base, target, guard_mode):
+                            inspected = gg_lock.inspect_lock(target)
+                            self.assertEqual(
+                                (inspected["structure"], inspected["reason"]),
+                                ("damaged", "directory_identity_mismatch"),
+                                inspected,
+                            )
+                            # Active marker suppresses the relocation diagnostic flag.
+                            self.assertFalse(inspected["relocation_candidate"])
+
+                            before = self._snapshot_nofollow(target)
+                            try:
+                                if transport == "none":
+                                    result = gg_lock.upgrade_offline(
+                                        target, offline_confirmed=True, resume_id=rid_foreign,
+                                    )
+                                else:
+                                    result = self._anchored_call(target, rid_foreign, transport)
+                            finally:
+                                _kill_recovery_caps()
+
+                            expected_triple = (
+                                ("blocked", "not_committed", "recovery_id_mismatch")
+                                if guard_mode == "intact"
+                                else (
+                                    "blocked",
+                                    "indeterminate",
+                                    "commit_state_unverifiable:recovery_id_mismatch",
+                                )
+                            )
+                            self.assertEqual(
+                                (result["status"], result["commit_state"], result["reason"]),
+                                expected_triple,
+                                result,
+                            )
+                            self.assertEqual(result["recovery_id"], rid_foreign)
+                            self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                            self.assertIn(str(rdir), result["preserved_paths"])
+                            self.assertIn(str(target / gg_lock.ACTIVE_NAME), result["preserved_paths"])
+                            self.assertEqual(self._snapshot_nofollow(target), before)
+
+        # 2. Copied post-30 workspace (with matching foreign active marker) in
+        #    public upgrade_offline hits recovery_guard_mismatch and routes
+        #    through _commit_point_verified's copy branch.
+        for guard_mode in guard_modes:
+            with self.subTest(
+                scenario="copied_post_30_active", transport="none", guard_mode=guard_mode,
+            ), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                source = base / "source"
+                target = base / "target"
+                source.mkdir()
+                target.mkdir()
+                (target / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                rid_foreign = self._make_post_30_workspace(source)
+
+                shutil.copytree(source / gg_lock.LOCK_DIR, target / gg_lock.LOCK_DIR)
+                shutil.copytree(source / gg_lock.RECOVERY_DIR, target / gg_lock.RECOVERY_DIR)
+                shutil.copy2(source / gg_lock.ACTIVE_NAME, target / gg_lock.ACTIVE_NAME)
+                rdir = target / gg_lock.RECOVERY_DIR / rid_foreign
+
+                with self._apply_copied_guard_mode(base, target, guard_mode):
+                    inspected = gg_lock.inspect_lock(target)
+                    self.assertEqual(
+                        (inspected["structure"], inspected["reason"]),
+                        ("damaged", "directory_identity_mismatch"),
+                        inspected,
+                    )
+                    self.assertFalse(inspected["relocation_candidate"])
+
+                    before = self._snapshot_nofollow(target)
+                    try:
+                        result = gg_lock.upgrade_offline(
+                            target, offline_confirmed=True, resume_id=rid_foreign,
+                        )
+                    finally:
+                        _kill_recovery_caps()
+
+                    expected_triple = (
+                        ("blocked", "not_committed", "recovery_guard_mismatch")
+                        if guard_mode == "intact"
+                        else (
+                            "blocked",
+                            "indeterminate",
+                            "commit_state_unverifiable:recovery_guard_mismatch",
+                        )
+                    )
+                    self.assertEqual(
+                        (result["status"], result["commit_state"], result["reason"]),
+                        expected_triple,
+                        result,
+                    )
+                    self.assertEqual(result["recovery_id"], rid_foreign)
+                    self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                    self.assertIn(str(rdir), result["preserved_paths"])
+                    self.assertIn(str(target / gg_lock.ACTIVE_NAME), result["preserved_paths"])
+                    self.assertEqual(self._snapshot_nofollow(target), before)
 
 
 if __name__ == "__main__":

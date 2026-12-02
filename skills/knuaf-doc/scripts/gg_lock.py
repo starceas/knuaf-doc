@@ -2132,19 +2132,35 @@ def _commit_point_verified(root, rdir):
         proto_guard_id = (
             proto.get("guard_identity") if proto is not None else None
         )
+        copied_guard_intact = False
+        if (
+            status["structure"] == "damaged"
+            and status.get("reason") == "directory_identity_mismatch"
+            and _valid_identity_shape(proto_dir_id, "directory")
+            and _valid_identity_shape(proto_guard_id, "file")
+            and gg_fs.same_identity(proto_guard_id, receipt_guard_id)
+        ):
+            try:
+                guard_st = os.lstat(str(Path(root) / LOCK_DIR / GUARD_NAME))
+            except OSError:
+                guard_st = None
+            copied_guard_intact = (
+                guard_st is not None
+                and not stat.S_ISLNK(guard_st.st_mode)
+                and not (
+                    getattr(guard_st, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                )
+                and stat.S_ISREG(guard_st.st_mode)
+                and guard_st.st_size >= 1
+            )
         foreign_control_intact = (
             (
                 status["structure"] == "ready"
                 and _valid_identity_shape(guard_id, "file")
                 and gg_fs.same_identity(guard_id, receipt_guard_id)
             )
-            or (
-                status["structure"] == "damaged"
-                and status.get("reason") == "directory_identity_mismatch"
-                and _valid_identity_shape(proto_dir_id, "directory")
-                and _valid_identity_shape(proto_guard_id, "file")
-                and gg_fs.same_identity(proto_guard_id, receipt_guard_id)
-            )
+            or copied_guard_intact
         )
         foreign_ok = (
             protocol_matches_receipt
