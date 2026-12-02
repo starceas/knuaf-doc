@@ -1784,9 +1784,14 @@ def _upgrade_offline_anchored(root, *, offline_confirmed, expected_identity, res
             # Keep the entire chain pinned through cleanup. Only its
             # validated absolute path is independent of process cwd.
             _run_fault("anchored")
-            if resume_id is None:
-                return _recovery_new(pin.path)
-            return _recovery_resume(pin.path, resume_id, expected_identity=expected)
+            try:
+                if resume_id is None:
+                    return _recovery_new(pin.path)
+                return _recovery_resume(pin.path, resume_id, expected_identity=expected)
+            except RecursionError:
+                return _recovery_result(
+                    resume_id, "blocked", "indeterminate", "anchored_worker_failed",
+                )
 
     if not sys.executable or not hasattr(os, "fchdir"):
         return _recovery_result(resume_id, "blocked", "not_committed", "anchor_unavailable")
@@ -2065,9 +2070,21 @@ def _recovery_error_result(root, rid, rdir, active, reason):
     )
 
 
+def _valid_identity_shape(ident, kind):
+    return (
+        isinstance(ident, dict)
+        and ident.get("platform") in ("darwin", "linux", "win32")
+        and ident.get("kind") == kind
+        and type(ident.get("device")) is int
+        and ident["device"] >= 0
+        and type(ident.get("inode")) is int
+        and ident["inode"] >= 1
+    )
+
+
 def _commit_point_verified(root, rdir):
     """True: valid claim-anchored 30-completed + matching new control.
-    False: clearly pre-commit. None: cannot determine."""
+    False: clearly pre-commit or foreign record. None: cannot determine."""
     rdir = Path(rdir)
     try:
         (rdir / "30-completed.json").lstat()
@@ -2094,17 +2111,45 @@ def _commit_point_verified(root, rdir):
         return None
     receipt, _sha = receipts["30-completed"]
     try:
-        status, _detail = _inspect(root)
-    except (OSError, ValueError, gg_fs.FsError, LockError):
+        status, detail = _inspect(root)
+    except (OSError, ValueError, gg_fs.FsError, LockError, RecursionError):
         return None
-    proto = status["protocol"] or {}
+    root_id = detail.get("root_identity") if isinstance(detail, dict) else None
+    claim_root_id = claim.get("root_identity")
+    if (
+        not _valid_identity_shape(root_id, "directory")
+        or not _valid_identity_shape(claim_root_id, "directory")
+    ):
+        return None
+    proto = status["protocol"] if isinstance(status["protocol"], dict) else {}
+    proto_root_id = proto.get("root_identity")
+    if not gg_fs.same_identity(claim_root_id, root_id):
+        if (
+            isinstance(receipt.get("recovery_id"), str)
+            and proto.get("recovery_id") == receipt.get("recovery_id")
+            and _valid_identity_shape(proto_root_id, "directory")
+            and gg_fs.same_identity(proto_root_id, root_id)
+        ):
+            return None
+        return False
+    guard_id = detail.get("guard_identity")
+    receipt_guard_id = receipt.get("installed_guard_identity")
     ok = (
         status["structure"] == "ready"
+        and _valid_identity_shape(proto_root_id, "directory")
+        and gg_fs.same_identity(proto_root_id, root_id)
         and isinstance(receipt.get("recovery_id"), str)
         and proto.get("recovery_id") == receipt.get("recovery_id")
         and isinstance(receipt.get("current_workspace_id"), str)
         and proto.get("workspace_id")
         == receipt.get("current_workspace_id")
+        and isinstance(detail.get("protocol_sha256"), str)
+        and isinstance(receipt.get("current_protocol_sha256"), str)
+        and detail.get("protocol_sha256")
+        == receipt.get("current_protocol_sha256")
+        and _valid_identity_shape(guard_id, "file")
+        and _valid_identity_shape(receipt_guard_id, "file")
+        and gg_fs.same_identity(guard_id, receipt_guard_id)
     )
     return True if ok else None
 

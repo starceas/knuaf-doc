@@ -1,0 +1,597 @@
+"""PR-2c: commit-point identity/protocol verification and Windows-pin RecursionError wrapping."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+import uuid
+from contextlib import ExitStack, contextmanager, nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from tests._harness import SCRIPTS, runtime
+from tests.test_p2_recovery import _boom, _kill_recovery_caps
+
+gg_fs = runtime("gg_fs")
+gg_lock = runtime("gg_lock")
+REAL_IDENTITY = gg_fs.identity
+
+# 3.12+ C JSON scanner ignores sys.getrecursionlimit(); exceed its C-stack guard.
+_OVERDEEP_JSON = b"[" * 1_000_000 + b"0" + b"]" * 1_000_000
+
+_POST_COMMIT_FAULT_WORKER = r"""
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import gg_lock
+import gg_lock_child
+
+
+def fault(stage):
+    if stage == "after_30-completed":
+        raise OSError("injected post-commit io error")
+
+
+gg_lock._FAULT = fault
+sys.argv[1:] = sys.argv[-2:]
+sys.exit(gg_lock_child.main())
+"""
+
+
+def snapshot(root: Path) -> dict[Path, bytes | None]:
+    return {
+        p.relative_to(root): None if p.is_dir() else p.read_bytes()
+        for p in root.rglob("*")
+    }
+
+
+def rechain_receipts(rdir: Path, claim_sha: str, updates: dict[str, dict] | None = None) -> None:
+    """Rewrite stage receipts in rdir with a consistent claim_sha256/previous_sha256 chain."""
+    updates = updates or {}
+    prev = None
+    for stage in gg_lock.STAGES:
+        receipt_path = rdir / f"{stage}.json"
+        receipt = json.loads(receipt_path.read_bytes())
+        receipt["claim_sha256"] = claim_sha
+        receipt["previous_sha256"] = prev
+        if stage in updates:
+            receipt.update(updates[stage])
+        payload = gg_fs.canonical_json_bytes(receipt)
+        receipt_path.write_bytes(payload)
+        prev = gg_fs.sha256_bytes(payload)
+
+
+class AnchoredCommitVerifyCase(unittest.TestCase):
+    transports = ("posix", "windows-pin") if (
+        sys.platform == "darwin" or sys.platform.startswith("linux")
+    ) else ("windows-pin",)
+
+    @contextmanager
+    def _workspace_identities(self, transport: str, *roots: Path):
+        def workspace_identity(path: Path, *, kind: str):
+            actual = REAL_IDENTITY(path, kind=kind)
+            if kind == "directory" and Path(path) in roots:
+                return dict(actual, platform="win32")
+            return actual
+
+        boundary = (
+            patch.object(gg_fs, "identity", side_effect=workspace_identity)
+            if transport == "windows-pin" else nullcontext()
+        )
+        with boundary:
+            yield
+
+    def _anchored_call(
+        self,
+        root: Path,
+        rid: str | None,
+        transport: str,
+        *,
+        pin_events: list[str] | None = None,
+    ):
+        expected = gg_fs.identity(root, kind="directory")
+        with ExitStack() as boundary:
+            if transport == "windows-pin":
+                pin = SimpleNamespace(path=root, handles=[701])
+
+                @contextmanager
+                def fake_directory(_path):
+                    if pin_events is not None:
+                        pin_events.append("enter")
+                    try:
+                        yield pin
+                    finally:
+                        if pin_events is not None:
+                            pin_events.append("exit")
+
+                fake = SimpleNamespace(
+                    supported=lambda: True,
+                    Directory=fake_directory,
+                    pinned_identity=lambda directory: gg_fs.identity(directory.path, kind="directory"),
+                    _pinned_filesystem_name=lambda _directory: "NTFS",
+                )
+                boundary.enter_context(patch.object(gg_lock, "sys", SimpleNamespace(platform="win32")))
+                boundary.enter_context(patch.object(gg_lock, "gg_winfs", fake))
+                boundary.enter_context(
+                    patch.object(
+                        gg_lock, "_FAULT",
+                        lambda stage: boundary.close() if stage == "anchored" else None,
+                    )
+                )
+            return gg_lock._upgrade_offline_anchored(
+                root, offline_confirmed=True, expected_identity=expected, resume_id=rid,
+            )
+
+    def _make_post_30_workspace(self, root: Path) -> str:
+        """Run recovery through 30-completed.json and stop before active cleanup."""
+        (root / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+
+        def fail_after_30(stage):
+            if stage == "after_30-completed":
+                raise OSError("injected post-commit io error")
+
+        with patch.object(gg_lock, "_FAULT", fail_after_30):
+            first = gg_lock.upgrade_offline(root, offline_confirmed=True)
+        self.assertEqual(
+            (first["status"], first["commit_state"]),
+            ("blocked", "committed_cleanup_pending"),
+            first,
+        )
+        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+        rid = first["recovery_id"]
+        self.assertTrue((root / gg_lock.RECOVERY_DIR / rid / "30-completed.json").exists())
+        self.assertTrue((root / gg_lock.ACTIVE_NAME).exists())
+        return rid
+
+    def _interrupted_at_active(self, root: Path) -> str:
+        with patch.object(gg_lock, "_FAULT", _boom("after_active")):
+            with self.assertRaisesRegex(RuntimeError, "fault:after_active"):
+                gg_lock.upgrade_offline(root, offline_confirmed=True)
+        _kill_recovery_caps()
+        return json.loads((root / gg_lock.ACTIVE_NAME).read_bytes())["recovery_id"]
+
+    # --- Finding 1 (repro 가): foreign completed record must close as not_committed ---
+
+    def test_foreign_completed_control_and_recovery_with_active_is_not_committed(self) -> None:
+        # Carbon sec1 Finding 1 repro (가): foreign .gg-lock + .gg-recovery/<rid>
+        # moved into an approved target that holds its own (or corrupt) active
+        # marker triggers recovery_id_mismatch/active_corrupt before the
+        # expected_identity check in _recovery_resume; _commit_point_verified
+        # must never report committed_cleanup_pending for a foreign record.
+        modes = (
+            ("other_active", "recovery_id_mismatch"),
+            ("corrupt_active", "active_corrupt"),
+        )
+        for transport in self.transports:
+            for active_mode, expected_reason in modes:
+                with self.subTest(
+                    transport=transport, active_mode=active_mode,
+                ), tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp).resolve()
+                    source, target = base / "source", base / "target"
+                    source.mkdir()
+                    target.mkdir()
+                    (source / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                    (target / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                    with self._workspace_identities(transport, source, target):
+                        completed = gg_lock.upgrade_offline(source, offline_confirmed=True)
+                        self.assertEqual(completed["status"], "completed", completed)
+                        rid_foreign = completed["recovery_id"]
+
+                        if active_mode == "other_active":
+                            rid_target = self._interrupted_at_active(target)
+                            self.assertNotEqual(rid_target, rid_foreign)
+                        else:
+                            (target / gg_lock.ACTIVE_NAME).write_bytes(b"{corrupt-active")
+
+                        # Move on the same volume so directory_identity and guard_identity
+                        # remain intact and _inspect reports ready/root_identity_mismatch.
+                        (source / gg_lock.LOCK_DIR).rename(target / gg_lock.LOCK_DIR)
+                        (target / gg_lock.RECOVERY_DIR).mkdir(exist_ok=True)
+                        (source / gg_lock.RECOVERY_DIR / rid_foreign).rename(
+                            target / gg_lock.RECOVERY_DIR / rid_foreign
+                        )
+
+                        inspected = gg_lock.inspect_lock(target)
+                        self.assertEqual(
+                            (inspected["structure"], inspected["reason"]),
+                            ("ready", "root_identity_mismatch"),
+                            inspected,
+                        )
+                        before = snapshot(target)
+                        try:
+                            result = self._anchored_call(target, rid_foreign, transport)
+                        finally:
+                            _kill_recovery_caps()
+
+                        self.assertEqual(
+                            (result["status"], result["commit_state"], result["reason"]),
+                            ("blocked", "not_committed", expected_reason),
+                            result,
+                        )
+                        self.assertEqual(result["recovery_id"], rid_foreign)
+                        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                        self.assertEqual(snapshot(target), before)
+
+    def test_foreign_completed_record_in_none_path_is_not_committed(self) -> None:
+        # In the legacy None path too, moving a foreign completed .gg-lock and
+        # .gg-recovery/<rid> into target must close as not_committed, never
+        # committed_cleanup_pending.
+        cases = (
+            ("other_active", "recovery_id_mismatch"),
+            ("matching_foreign_active", "root_identity_mismatch"),
+        )
+        for mode, expected_reason in cases:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp).resolve()
+                source, target = base / "source", base / "target"
+                source.mkdir()
+                target.mkdir()
+                (target / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+
+                if mode == "other_active":
+                    (source / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                    completed = gg_lock.upgrade_offline(source, offline_confirmed=True)
+                    self.assertEqual(completed["status"], "completed", completed)
+                    rid_foreign = completed["recovery_id"]
+                    self._interrupted_at_active(target)
+                    (source / gg_lock.LOCK_DIR).rename(target / gg_lock.LOCK_DIR)
+                    (source / gg_lock.RECOVERY_DIR / rid_foreign).rename(
+                        target / gg_lock.RECOVERY_DIR / rid_foreign
+                    )
+                else:
+                    rid_foreign = self._make_post_30_workspace(source)
+                    (source / gg_lock.LOCK_DIR).rename(target / gg_lock.LOCK_DIR)
+                    (source / gg_lock.RECOVERY_DIR).rename(target / gg_lock.RECOVERY_DIR)
+                    (source / gg_lock.ACTIVE_NAME).rename(target / gg_lock.ACTIVE_NAME)
+
+                before = snapshot(target)
+                result = gg_lock.upgrade_offline(
+                    target, offline_confirmed=True, resume_id=rid_foreign,
+                )
+                self.assertEqual(
+                    (result["status"], result["commit_state"], result["reason"]),
+                    ("blocked", "not_committed", expected_reason),
+                    result,
+                )
+                self.assertEqual(result["recovery_id"], rid_foreign)
+                self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                self.assertEqual(snapshot(target), before)
+
+    # --- Finding 1 (repro 나): tampered protocol/guard after 30-completed is indeterminate ---
+
+    def test_tampered_protocol_after_30_completed_is_indeterminate(self) -> None:
+        # Carbon sec1 Finding 1 repro (나): on the same workspace after
+        # 30-completed.json is written, tampering .gg-lock/protocol.json (or
+        # replacing guard and updating protocol.json) must not be overwritten
+        # back to committed_cleanup_pending by _commit_point_verified.
+        tamper_modes = ("protocol_extra_field", "guard_and_protocol_repointed")
+        all_paths = (*self.transports, "none")
+        for transport in all_paths:
+            for tamper in tamper_modes:
+                with self.subTest(
+                    transport=transport, tamper=tamper,
+                ), tempfile.TemporaryDirectory() as tmp:
+                    base = Path(tmp).resolve()
+                    root = base / "ws"
+                    root.mkdir()
+                    with self._workspace_identities(transport, root):
+                        rid = self._make_post_30_workspace(root)
+                        proto_path = root / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME
+                        proto = json.loads(proto_path.read_bytes())
+
+                        if tamper == "protocol_extra_field":
+                            proto["tampered"] = True
+                            proto_path.write_bytes(gg_fs.canonical_json_bytes(proto))
+                        else:
+                            guard_path = root / gg_lock.LOCK_DIR / gg_lock.GUARD_NAME
+                            old_guard_id = gg_fs.identity(guard_path, kind="file")
+                            # Keep the old guard file outside root so the new guard
+                            # receives a distinct inode on all filesystems.
+                            guard_path.rename(base / "old-guard-keep")
+                            guard_path.write_bytes(b"\x00")
+                            new_guard_id = gg_fs.identity(guard_path, kind="file")
+                            self.assertFalse(gg_fs.same_identity(old_guard_id, new_guard_id))
+                            proto["guard_identity"] = new_guard_id
+                            proto_path.write_bytes(gg_fs.canonical_json_bytes(proto))
+
+                        inspected = gg_lock.inspect_lock(root)
+                        self.assertEqual(
+                            (inspected["structure"], inspected["reason"]),
+                            ("ready", "recovery_active"),
+                            inspected,
+                        )
+                        before = snapshot(root)
+                        if transport == "none":
+                            result = gg_lock.upgrade_offline(
+                                root, offline_confirmed=True, resume_id=rid,
+                            )
+                        else:
+                            result = self._anchored_call(root, rid, transport)
+
+                        self.assertEqual(
+                            (result["status"], result["commit_state"], result["reason"]),
+                            ("blocked", "indeterminate", "commit_state_unverifiable:installed_protocol_mismatch"),
+                            result,
+                        )
+                        self.assertEqual(result["recovery_id"], rid)
+                        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                        self.assertIn(str(root / gg_lock.RECOVERY_DIR / rid), result["preserved_paths"])
+                        self.assertIn(str(root / gg_lock.ACTIVE_NAME), result["preserved_paths"])
+                        self.assertEqual(snapshot(root), before)
+
+    def test_commit_point_verified_isolated_checks(self) -> None:
+        # Isolate each individual verification condition in _commit_point_verified
+        # so reverting any single check turns at least one subtest red.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+
+            # 1. protocol_sha256 mismatch alone (same parsed JSON, non-canonical bytes).
+            with self.subTest(check="protocol_sha256_bytes_mismatch"):
+                root = base / "ws-proto-bytes"
+                root.mkdir()
+                rid = self._make_post_30_workspace(root)
+                rdir = root / gg_lock.RECOVERY_DIR / rid
+                proto_path = root / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME
+                proto = json.loads(proto_path.read_bytes())
+                non_canonical = json.dumps(proto, indent=2).encode("utf-8")
+                self.assertNotEqual(non_canonical, proto_path.read_bytes())
+                proto_path.write_bytes(non_canonical)
+                self.assertIsNone(gg_lock._commit_point_verified(root, rdir))
+
+            # 2. guard_identity mismatch alone (protocol_sha256 updated in receipts,
+            #    only installed_guard_identity differs from live guard_identity).
+            with self.subTest(check="guard_identity_mismatch_only"):
+                root = base / "ws-guard-only"
+                root.mkdir()
+                rid = self._make_post_30_workspace(root)
+                rdir = root / gg_lock.RECOVERY_DIR / rid
+                guard_path = root / gg_lock.LOCK_DIR / gg_lock.GUARD_NAME
+                old_guard_id = gg_fs.identity(guard_path, kind="file")
+                guard_path.rename(base / "old-guard-isolated")
+                guard_path.write_bytes(b"\x00")
+                new_guard_id = gg_fs.identity(guard_path, kind="file")
+                self.assertFalse(gg_fs.same_identity(old_guard_id, new_guard_id))
+                proto_path = root / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME
+                proto = json.loads(proto_path.read_bytes())
+                proto["guard_identity"] = new_guard_id
+                proto_bytes = gg_fs.canonical_json_bytes(proto)
+                proto_path.write_bytes(proto_bytes)
+                new_proto_sha = gg_fs.sha256_bytes(proto_bytes)
+                claim_sha = gg_fs.sha256_bytes((rdir / "claim.json").read_bytes())
+                rechain_receipts(
+                    rdir,
+                    claim_sha,
+                    {
+                        "20-installed": {
+                            "installed_protocol_sha256": new_proto_sha,
+                            "current_protocol_sha256": new_proto_sha,
+                        },
+                        "30-completed": {
+                            "installed_protocol_sha256": new_proto_sha,
+                            "current_protocol_sha256": new_proto_sha,
+                        },
+                    },
+                )
+                self.assertIsNone(gg_lock._commit_point_verified(root, rdir))
+
+            # 3. proto.root_identity mismatch while claim.root_identity matches root
+            #    (and receipts updated to match the tampered protocol hash).
+            with self.subTest(check="proto_root_identity_mismatch_only"):
+                root = base / "ws-proto-root"
+                other = base / "other-dir-proto"
+                root.mkdir()
+                other.mkdir()
+                rid = self._make_post_30_workspace(root)
+                rdir = root / gg_lock.RECOVERY_DIR / rid
+                proto_path = root / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME
+                proto = json.loads(proto_path.read_bytes())
+                proto["root_identity"] = gg_fs.identity(other, kind="directory")
+                proto_bytes = gg_fs.canonical_json_bytes(proto)
+                proto_path.write_bytes(proto_bytes)
+                new_proto_sha = gg_fs.sha256_bytes(proto_bytes)
+                claim_sha = gg_fs.sha256_bytes((rdir / "claim.json").read_bytes())
+                rechain_receipts(
+                    rdir,
+                    claim_sha,
+                    {
+                        "20-installed": {
+                            "installed_protocol_sha256": new_proto_sha,
+                            "current_protocol_sha256": new_proto_sha,
+                        },
+                        "30-completed": {
+                            "installed_protocol_sha256": new_proto_sha,
+                            "current_protocol_sha256": new_proto_sha,
+                        },
+                    },
+                )
+                self.assertIsNone(gg_lock._commit_point_verified(root, rdir))
+
+            # 4. Contradictory tamper: claim.root_identity altered to another valid
+            #    dir while live protocol still names this root and recovery -> None.
+            with self.subTest(check="claim_root_identity_contradicts_live_protocol"):
+                root = base / "ws-claim-contra"
+                other = base / "other-dir-claim"
+                root.mkdir()
+                other.mkdir()
+                rid = self._make_post_30_workspace(root)
+                rdir = root / gg_lock.RECOVERY_DIR / rid
+                claim_path = rdir / "claim.json"
+                claim = json.loads(claim_path.read_bytes())
+                claim["root_identity"] = gg_fs.identity(other, kind="directory")
+                claim_bytes = gg_fs.canonical_json_bytes(claim)
+                claim_path.write_bytes(claim_bytes)
+                rechain_receipts(rdir, gg_fs.sha256_bytes(claim_bytes))
+                self.assertIsNone(gg_lock._commit_point_verified(root, rdir))
+
+            # 5. Malformed claim.root_identity (invalid shape) -> None (indeterminate),
+            #    never True and never False.
+            with self.subTest(check="claim_root_identity_malformed"):
+                root = base / "ws-claim-malformed"
+                root.mkdir()
+                rid = self._make_post_30_workspace(root)
+                rdir = root / gg_lock.RECOVERY_DIR / rid
+                claim_path = rdir / "claim.json"
+                claim = json.loads(claim_path.read_bytes())
+                valid = claim["root_identity"]
+                for bad in ({}, dict(valid, inode=True), dict(valid, device=-1), dict(valid, kind="file")):
+                    with self.subTest(bad=bad):
+                        claim["root_identity"] = bad
+                        claim_bytes = gg_fs.canonical_json_bytes(claim)
+                        claim_path.write_bytes(claim_bytes)
+                        rechain_receipts(rdir, gg_fs.sha256_bytes(claim_bytes))
+                        self.assertIsNone(gg_lock._commit_point_verified(root, rdir))
+
+    def test_commit_point_verified_catches_recursion_error_from_inspect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            rid = self._make_post_30_workspace(root)
+            rdir = root / gg_lock.RECOVERY_DIR / rid
+            proto_path = root / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME
+            proto_path.write_bytes(_OVERDEEP_JSON)
+            with self.assertRaises(RecursionError):
+                json.loads(proto_path.read_bytes())
+            self.assertIsNone(gg_lock._commit_point_verified(root, rdir))
+
+    # --- Positive control: legitimate post-30 cleanup failure stays committed_cleanup_pending ---
+
+    def test_valid_post_commit_cleanup_failure_remains_committed_cleanup_pending(self) -> None:
+        # Legitimate post-30 active cleanup failure on the same intact folder
+        # must still report committed_cleanup_pending (never downgraded to
+        # indeterminate) across POSIX, Windows-pin, and legacy None paths.
+        all_paths = (*self.transports, "none")
+        for transport in all_paths:
+            with self.subTest(transport=transport, mode="post_30_io_error"), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                with self._workspace_identities(transport, root):
+                    if transport == "posix":
+                        argv = (
+                            "-I", "-X", "utf8", "-c", _POST_COMMIT_FAULT_WORKER,
+                            str(SCRIPTS),
+                        )
+                        with patch.object(gg_lock, "_ANCHOR_CHILD_ARGV", argv):
+                            result = self._anchored_call(root, None, transport)
+                    elif transport == "windows-pin":
+                        def post_fault(stage):
+                            if stage == "after_30-completed":
+                                raise OSError("injected post-commit io error")
+
+                        with patch.object(gg_lock, "_FAULT", post_fault):
+                            result = self._anchored_call(root, None, transport)
+                    else:
+                        def post_fault(stage):
+                            if stage == "after_30-completed":
+                                raise OSError("injected post-commit io error")
+
+                        with patch.object(gg_lock, "_FAULT", post_fault):
+                            result = gg_lock.upgrade_offline(root, offline_confirmed=True)
+
+                    self.assertEqual(
+                        (result["status"], result["commit_state"]),
+                        ("blocked", "committed_cleanup_pending"),
+                        result,
+                    )
+                    rid = result["recovery_id"]
+                    self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                    self.assertTrue((root / gg_lock.RECOVERY_DIR / rid / "30-completed.json").exists())
+                    self.assertTrue((root / gg_lock.ACTIVE_NAME).exists())
+
+                    if transport == "none":
+                        finished = gg_lock.upgrade_offline(root, offline_confirmed=True, resume_id=rid)
+                    else:
+                        finished = self._anchored_call(root, rid, transport)
+                    self.assertEqual(
+                        (finished["status"], finished["commit_state"]),
+                        ("completed", "committed"),
+                        finished,
+                    )
+                    self.assertFalse((root / gg_lock.ACTIVE_NAME).exists())
+
+        # Direct active unlink failure in _recovery_cleanup on windows-pin and None.
+        for transport in ("windows-pin", "none"):
+            with self.subTest(transport=transport, mode="active_unlink_failure"), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                orig_unlink = os.unlink
+                failed = {"done": False}
+
+                def fail_active_unlink(path, *args, **kwargs):
+                    if str(path).endswith(gg_lock.ACTIVE_NAME) and not failed["done"]:
+                        failed["done"] = True
+                        raise OSError("simulated active unlink failure")
+                    return orig_unlink(path, *args, **kwargs)
+
+                with self._workspace_identities(transport, root):
+                    with patch.object(os, "unlink", side_effect=fail_active_unlink):
+                        if transport == "none":
+                            result = gg_lock.upgrade_offline(root, offline_confirmed=True)
+                        else:
+                            result = self._anchored_call(root, None, transport)
+
+                    self.assertEqual(
+                        (result["status"], result["commit_state"], result["reason"]),
+                        ("blocked", "committed_cleanup_pending", "cleanup_failed"),
+                        result,
+                    )
+                    self.assertTrue(result["cleanup_errors"])
+                    self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+
+    # --- Finding 2 (advisory): Windows-pin in-process RecursionError wrapped cleanly ---
+
+    def test_windows_pin_overdeep_active_and_protocol_json_returns_anchored_worker_failed(self) -> None:
+        # Carbon sec1 Finding 2: deeply nested JSON in .gg-recovery-active.json
+        # or .gg-lock/protocol.json must return structured
+        # blocked/indeterminate/anchored_worker_failed (matching POSIX) without
+        # leaking RecursionError, releasing both the Directory pin and any held
+        # recovery guard.
+        with self.assertRaises(RecursionError):
+            json.loads(_OVERDEEP_JSON)
+
+        cases = (
+            "overdeep_active_on_resume",
+            "overdeep_protocol_on_new",
+            "overdeep_protocol_on_resume_releases_guard",
+        )
+        for transport in self.transports:
+            for case in cases:
+                with self.subTest(
+                    transport=transport, case=case,
+                ), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    (root / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                    pin_events: list[str] = []
+
+                    with self._workspace_identities(transport, root):
+                        if case == "overdeep_active_on_resume":
+                            rid = str(uuid.uuid4())
+                            (root / gg_lock.ACTIVE_NAME).write_bytes(_OVERDEEP_JSON)
+                        elif case == "overdeep_protocol_on_new":
+                            rid = None
+                            lockdir = root / gg_lock.LOCK_DIR
+                            lockdir.mkdir()
+                            (lockdir / gg_lock.PROTOCOL_NAME).write_bytes(_OVERDEEP_JSON)
+                        else:
+                            rid = self._make_post_30_workspace(root)
+                            (root / gg_lock.LOCK_DIR / gg_lock.PROTOCOL_NAME).write_bytes(_OVERDEEP_JSON)
+
+                        before = snapshot(root)
+                        result = self._anchored_call(
+                            root, rid, transport, pin_events=pin_events,
+                        )
+
+                        self.assertEqual(
+                            (result["status"], result["commit_state"], result["reason"]),
+                            ("blocked", "indeterminate", "anchored_worker_failed"),
+                            result,
+                        )
+                        self.assertEqual(result["recovery_id"], rid)
+                        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                        if transport == "windows-pin":
+                            self.assertEqual(pin_events, ["enter", "exit"])
+                        self.assertEqual(snapshot(root), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
