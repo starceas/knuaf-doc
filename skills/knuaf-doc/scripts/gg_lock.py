@@ -2052,17 +2052,33 @@ def _recovery_error_result(root, rid, rdir, active, reason):
 
 
 def _commit_point_verified(root, rdir):
-    """True: valid 30-completed + matching new control. False: clearly
-    pre-commit. None: cannot determine."""
+    """True: valid claim-anchored 30-completed + matching new control.
+    False: clearly pre-commit. None: cannot determine."""
     rdir = Path(rdir)
     try:
-        receipt, _sha = _read_stage(rdir, "30-completed")
+        (rdir / "30-completed.json").lstat()
     except FileNotFoundError:
         return False
-    except (OSError, ValueError, gg_fs.FsError, LockError, RecursionError):
+    except OSError:
         return None
-    if not isinstance(receipt, dict):
+    try:
+        claim, claim_sha = _read_stage(rdir, "claim")
+        if (
+            not isinstance(claim, dict)
+            or claim.get("schema") != CLAIM_SCHEMA
+            or not isinstance(claim.get("recovery_id"), str)
+            or claim.get("recovery_id") != rdir.name
+        ):
+            return None
+        receipts, last = _validate_chain(root, rdir, claim, claim_sha)
+    except (
+        OSError, ValueError, gg_fs.FsError, LockError,
+        KeyError, TypeError, RecursionError,
+    ):
         return None
+    if last != "30-completed":
+        return None
+    receipt, _sha = receipts["30-completed"]
     try:
         status, _detail = _inspect(root)
     except (OSError, ValueError, gg_fs.FsError, LockError):
@@ -2090,8 +2106,10 @@ def _validate_chain(root, rdir, claim, claim_sha256):
             break
         try:
             receipt, sha = _read_stage(rdir, stage)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             raise LockError("damaged", "stage_receipt_unreadable")
+        if not isinstance(receipt, dict):
+            raise LockError("damaged", "stage_schema")
         if receipt.get("schema") != STAGE_SCHEMA:
             raise LockError("damaged", "stage_schema")
         if receipt.get("recovery_id") != claim["recovery_id"]:

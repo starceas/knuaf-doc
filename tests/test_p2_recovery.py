@@ -683,6 +683,73 @@ class RecoveryCase(ContractCase):
                         )
                         self.assertFalse((sub / gg_lock.ACTIVE_NAME).exists())
 
+    def test_corrupted_completed_receipt_on_active_resume_is_indeterminate(self):
+        # I-01 r1: active recovery left after 30-completed whose receipt is
+        # tampered to (a) ID-only dict, (b) JSON array [], or (c) deep JSON
+        # must report blocked/indeterminate without raising and preserve evidence.
+        cases = (
+            ("ids_only_dict", "commit_state_unverifiable:stage_schema"),
+            ("json_array", "commit_state_unverifiable:stage_schema"),
+            ("deep_json", "commit_state_unverifiable:stage_receipt_unreadable"),
+        )
+        for kind, expected_reason in cases:
+            with self.subTest(kind=kind):
+                sub = Path(self.tmp.name) / f"i01-r1-{kind}"
+                sub.mkdir()
+                (sub / "project.json").write_text('{"schema_version":2,"revision":0}')
+
+                def fail_after_30(stage):
+                    if stage == "after_30-completed":
+                        raise OSError("simulated post-commit io")
+
+                with patch.object(gg_lock, "_FAULT", fail_after_30):
+                    first = gg_lock.upgrade_offline(sub, offline_confirmed=True)
+
+                self.assertEqual(
+                    (first["status"], first["commit_state"]),
+                    ("blocked", "committed_cleanup_pending"),
+                    first,
+                )
+                self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                rid = first["recovery_id"]
+                rdir = sub / ".gg-recovery" / rid
+                active = sub / gg_lock.ACTIVE_NAME
+                completed_path = rdir / "30-completed.json"
+                orig = json.loads(completed_path.read_bytes())
+
+                if kind == "ids_only_dict":
+                    corrupted = json.dumps({
+                        "recovery_id": orig["recovery_id"],
+                        "current_workspace_id": orig["current_workspace_id"],
+                    }).encode("utf-8")
+                elif kind == "json_array":
+                    corrupted = b"[]"
+                else:
+                    depth = 1_000_000
+                    corrupted = b"[" * depth + b"0" + b"]" * depth
+                completed_path.write_bytes(corrupted)
+                active_before = active.read_bytes()
+                claim_before = (rdir / "claim.json").read_bytes()
+
+                resumed = gg_lock.upgrade_offline(
+                    sub, offline_confirmed=True, resume_id=rid
+                )
+                self.assertEqual(
+                    (resumed["status"], resumed["commit_state"], resumed["reason"]),
+                    ("blocked", "indeterminate", expected_reason),
+                    resumed,
+                )
+                self.assertEqual(resumed["recovery_id"], rid)
+                self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                self.assertIn(str(rdir), resumed["preserved_paths"])
+                self.assertIn(str(active), resumed["preserved_paths"])
+                self.assertTrue(active.exists())
+                self.assertEqual(active.read_bytes(), active_before)
+                self.assertEqual((rdir / "claim.json").read_bytes(), claim_before)
+                self.assertEqual(completed_path.read_bytes(), corrupted)
+                for stage in ("00-prepared", "10-quarantined", "20-installed"):
+                    self.assertTrue((rdir / f"{stage}.json").exists())
+
     def test_failed_recovery_releases_own_guard_for_in_process_resume(self):
         # I-02: failure in _recovery_new or _recovery_resume must release
         # only this call's guard handles and registry entry, keep on-disk

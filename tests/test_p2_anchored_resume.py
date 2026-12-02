@@ -405,6 +405,76 @@ class AnchoredResumeCase(unittest.TestCase):
                             )
                             self.assertFalse((root / gg_lock.ACTIVE_NAME).exists())
 
+    def test_corrupted_completed_receipt_on_active_resume_is_indeterminate(self) -> None:
+        # I-01 r1 across both POSIX worker and Windows-pin stand-in paths:
+        # active recovery left after 30-completed whose receipt is tampered
+        # to (a) ID-only dict, (b) JSON array [], or (c) deep JSON must
+        # report blocked/indeterminate and preserve all on-disk evidence.
+        cases = (
+            ("ids_only_dict", "commit_state_unverifiable:stage_schema"),
+            ("json_array", "commit_state_unverifiable:stage_schema"),
+            ("deep_json", "commit_state_unverifiable:stage_receipt_unreadable"),
+        )
+        for transport in self.transports:
+            for kind, expected_reason in cases:
+                with self.subTest(
+                    transport=transport, kind=kind,
+                ), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    (root / "project.json").write_bytes(b'{"schema_version":2,"revision":0}')
+                    with self._workspace_identities(transport, root):
+                        if transport == "posix":
+                            argv = (
+                                "-I", "-X", "utf8", "-c", _POST_COMMIT_FAULT_WORKER,
+                                str(SCRIPTS), "verifiable",
+                            )
+                            with patch.object(gg_lock, "_ANCHOR_CHILD_ARGV", argv):
+                                first = self._anchored_call(root, None, transport)
+                        else:
+                            def post_fault(stage):
+                                if stage == "after_30-completed":
+                                    raise OSError("injected post-commit io error")
+
+                            with patch.object(gg_lock, "_FAULT", post_fault):
+                                first = self._anchored_call(root, None, transport)
+
+                        self.assertEqual(
+                            (first["status"], first["commit_state"]),
+                            ("blocked", "committed_cleanup_pending"),
+                            first,
+                        )
+                        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                        rid = first["recovery_id"]
+                        rdir = root / gg_lock.RECOVERY_DIR / rid
+                        active = root / gg_lock.ACTIVE_NAME
+                        completed_path = rdir / "30-completed.json"
+                        orig = json.loads(completed_path.read_bytes())
+
+                        if kind == "ids_only_dict":
+                            corrupted = json.dumps({
+                                "recovery_id": orig["recovery_id"],
+                                "current_workspace_id": orig["current_workspace_id"],
+                            }).encode("utf-8")
+                        elif kind == "json_array":
+                            corrupted = b"[]"
+                        else:
+                            depth = 1_000_000
+                            corrupted = b"[" * depth + b"0" + b"]" * depth
+                        completed_path.write_bytes(corrupted)
+                        before = snapshot(root)
+
+                        resumed = self._anchored_call(root, rid, transport)
+                        self.assertEqual(
+                            (resumed["status"], resumed["commit_state"], resumed["reason"]),
+                            ("blocked", "indeterminate", expected_reason),
+                            resumed,
+                        )
+                        self.assertEqual(resumed["recovery_id"], rid)
+                        self.assertEqual(gg_lock._RECOVERY_CAPS, {})
+                        self.assertIn(str(rdir), resumed["preserved_paths"])
+                        self.assertIn(str(active), resumed["preserved_paths"])
+                        self.assertEqual(snapshot(root), before)
+
     def test_windows_pin_in_process_resume_after_quarantine_failure(self) -> None:
         # I-02: Windows-pin runs recovery in-process; failing at stage 10 must
         # release the guard while keeping disk records so same-process resume works.
