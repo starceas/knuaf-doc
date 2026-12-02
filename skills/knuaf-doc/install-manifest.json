@@ -271,7 +271,7 @@
   "scripts/gg_tidy.py": "b42324e56a16c7ce4a471e6b473ae0f1266a8ed0cfdd58d4ba2f4824c9c555f0",
   "scripts/gg_toc_check.py": "4e1afb78e91e22e40e09fb1b0d524e63e2cfb91b1de50c2743778d2afa5d4744",
   "scripts/gg_update.py": "85c31ddc983eb4b8acd65536894e74096a9c0c7a85443f74ebb7b71915d88b3d",
-  "scripts/gg_winfs.py": "389d5db5b18828ce22cb575c825ecb60f3236762a913323982ca6dbb7cf4fc7b",
+  "scripts/gg_winfs.py": "5b2e646e305a6fb63eb05543a6be78895a05bfee6ec60ad309a401a4a159db53",
   "scripts/gg_workbook_audit.py": "651505c89c6475fdda1373abab6acbf349984478ffdbe7c1c39c792222d040c4",
   "scripts/gg_workbook_registry.py": "37070f13c611b1a80e949fc06e7a96bd24c9d42c9f76eb911eb3fef14aaf002a",
   "scripts/gg_workbook_structure_audit.py": "49f261b19ce464052602424e044b754c5cbfcfcdcc4ece6e7b0e13d7003cac16",

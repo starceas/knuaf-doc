@@ -2,6 +2,7 @@
 import ctypes
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -160,6 +161,83 @@ class FilesystemDetectionUnitTests(unittest.TestCase):
             self.assertEqual(gg_fs._pinned_filesystem_type(pin, winfs=gg_winfs), "unknown")
         self.assertEqual(gg_fs._pinned_filesystem_type(SimpleNamespace(handles=[]), winfs=gg_winfs), "unknown")
 
+    def test_windows_diagnostic_path_uses_delete_share_leaf_without_pin(self) -> None:
+        fake_path = Path("C:/work/project")
+        invalid_handle = ctypes.c_void_p(-1).value
+        dir_calls = []
+        opened = []
+        queried = []
+        closed = []
+
+        def forbid_directory(*args, **kwargs):
+            dir_calls.append((args, kwargs))
+            raise AssertionError("diagnostic lookup opened Directory pin")
+
+        def make_api(fs_name: str, *, handle_value=404, vol_ok: int = 1):
+            def create_file(native_path, access, share, _sec, creation, flags, _tmpl):
+                opened.append((native_path, access, share, creation, flags))
+                return handle_value
+
+            def get_vol(handle, _vbuf, _vlen, _ser, _mcl, _flags, fsbuf, fslen):
+                queried.append(handle)
+                if not vol_ok:
+                    return 0
+                fsbuf.value = fs_name[: fslen - 1]
+                return 1
+
+            def close_handle(handle):
+                closed.append(handle)
+                return 1
+
+            return SimpleNamespace(
+                CreateFileW=create_file,
+                GetVolumeInformationByHandleW=get_vol,
+                CloseHandle=close_handle,
+            )
+
+        for raw, expected in (("NTFS", "ntfs"), ("FAT32", "fat32"), ("exFAT", "exfat")):
+            dir_calls.clear()
+            opened.clear()
+            queried.clear()
+            closed.clear()
+            with self.subTest(raw=raw), \
+                    patch.object(gg_fs, "sys", SimpleNamespace(platform="win32")), \
+                    patch.object(gg_winfs, "Directory", side_effect=forbid_directory), \
+                    patch.object(gg_winfs, "_absolute", return_value=fake_path), \
+                    patch.object(gg_winfs, "_api", return_value=make_api(raw)):
+                self.assertEqual(gg_fs._path_filesystem_type(fake_path), expected)
+                self.assertEqual(dir_calls, [])
+                self.assertEqual(len(opened), 1)
+                native_path, access, share, creation, flags = opened[0]
+                self.assertEqual(native_path, gg_winfs._native(fake_path))
+                self.assertEqual(access, gg_winfs._ATTR)
+                self.assertTrue(share & 0x4)
+                self.assertEqual(share, 7)
+                self.assertEqual(creation, 3)
+                self.assertEqual(flags, gg_winfs._OPEN_REPARSE | gg_winfs._BACKUP)
+                self.assertEqual(queried, [404])
+                self.assertEqual(closed, [404])
+
+        # Open failure, volume query failure, and rejected paths all degrade to unknown without pins or leaks.
+        for label, api, abs_patch, want_queried, want_closed in (
+            ("invalid_handle", make_api("NTFS", handle_value=invalid_handle), {"return_value": fake_path}, [], []),
+            ("volume_query_failed", make_api("NTFS", vol_ok=0), {"return_value": fake_path}, [404], [404]),
+            ("rejected_path", make_api("NTFS"), {"side_effect": ValueError("only local drive paths are supported")}, [], []),
+        ):
+            dir_calls.clear()
+            opened.clear()
+            queried.clear()
+            closed.clear()
+            with self.subTest(failure=label), \
+                    patch.object(gg_fs, "sys", SimpleNamespace(platform="win32")), \
+                    patch.object(gg_winfs, "Directory", side_effect=forbid_directory), \
+                    patch.object(gg_winfs, "_absolute", **abs_patch), \
+                    patch.object(gg_winfs, "_api", return_value=api):
+                self.assertEqual(gg_fs._path_filesystem_type(fake_path), "unknown")
+                self.assertEqual(dir_calls, [])
+                self.assertEqual(queried, want_queried)
+                self.assertEqual(closed, want_closed)
+
     @unittest.skipUnless(
         sys.platform == "darwin" or sys.platform.startswith("linux"),
         "real POSIX fstatfs check runs on macOS and Linux",
@@ -178,12 +256,55 @@ class FilesystemDetectionUnitTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "native Windows NTFS filesystem")
     def test_live_windows_filesystem_detection_returns_ntfs(self) -> None:
+        rename_code = (
+            "import os, sys\n"
+            "try:\n"
+            "    os.rename(sys.argv[1], sys.argv[2])\n"
+            "except OSError as error:\n"
+            "    print(error.winerror)\n"
+            "else:\n"
+            "    print(0)\n"
+        )
         with tempfile.TemporaryDirectory(prefix="gg-usbfs-win-") as tmp:
-            root = Path(tmp).resolve()
+            base = Path(tmp).resolve()
+            root = base / "inspect"
+            root.mkdir()
             with gg_winfs.Directory(root) as pin:
                 self.assertEqual(gg_fs._pinned_filesystem_type(pin), "ntfs")
             self.assertEqual(gg_fs._path_filesystem_type(root), "ntfs")
             self.assertEqual(gg_lock.inspect_lock(root)["filesystem"], "ntfs")
+
+            def rename_in_child(src: Path, dst: Path) -> int:
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", "-S", "-c", rename_code, str(src), str(dst)],
+                    cwd=base, capture_output=True, text=True, timeout=30, check=True,
+                )
+                return int(proc.stdout.strip())
+
+            # Synchronize rename while the diagnostic leaf handle is held open: must succeed.
+            diag_root = base / "diag-target"
+            diag_root.mkdir()
+            renamed = base / "diag-renamed"
+            rename_codes = []
+            real_handle_reader = gg_winfs._handle_filesystem_name
+
+            def read_while_renaming(handle):
+                rename_codes.append(rename_in_child(diag_root, renamed))
+                return real_handle_reader(handle)
+
+            with patch.object(gg_winfs, "_handle_filesystem_name", side_effect=read_while_renaming):
+                self.assertEqual(gg_fs._path_filesystem_type(diag_root), "ntfs")
+            self.assertEqual(rename_codes, [0])
+            self.assertFalse(diag_root.exists())
+            self.assertTrue(renamed.is_dir())
+
+            # On the same folder, an approval Directory pin must still deny rename.
+            blocked_dst = base / "diag-blocked"
+            with gg_winfs.Directory(renamed) as pin:
+                self.assertEqual(gg_fs._pinned_filesystem_type(pin), "ntfs")
+                self.assertIn(rename_in_child(renamed, blocked_dst), (5, 32))
+            self.assertTrue(renamed.is_dir())
+            self.assertFalse(blocked_dst.exists())
 
 
 class AnchoredFilesystemGateTests(unittest.TestCase):

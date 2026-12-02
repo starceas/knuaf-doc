@@ -244,13 +244,32 @@ def _pinned_filesystem_name(directory: Directory):
     return _handle_filesystem_name(handles[-1])
 
 
+def _open_diagnostic_handle(path):
+    """Open only the leaf directory with FILE_SHARE_DELETE so moves are never blocked."""
+    p = _absolute(path)
+    handle = _api().CreateFileW(
+        _native(p), _ATTR, 7, None, 3, _OPEN_REPARSE | _BACKUP, None,
+    )
+    if not handle or handle == ctypes.c_void_p(-1).value:
+        return None
+    return handle
+
+
 def _path_filesystem_name(path):
-    """Best-effort raw filesystem name for diagnostics via a short-lived pin."""
+    """Best-effort raw filesystem name for diagnostics without blocking moves."""
     try:
-        with Directory(path) as directory:
-            return _pinned_filesystem_name(directory)
+        handle = _open_diagnostic_handle(path)
     except (OSError, ValueError):
         return None
+    if handle is None:
+        return None
+    try:
+        return _handle_filesystem_name(handle)
+    finally:
+        try:
+            _close(handle)
+        except OSError:
+            pass
 
 
 def identity(path, kind):
