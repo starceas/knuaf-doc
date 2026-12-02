@@ -78,6 +78,12 @@ def _api():
                                                    ctypes.c_void_p,
                                                    wintypes.DWORD]
         api.SetFileInformationByHandle.restype = wintypes.BOOL
+        vol_info = getattr(api, "GetVolumeInformationByHandleW", None)
+        if vol_info is not None:
+            dword_p = ctypes.POINTER(wintypes.DWORD)
+            vol_info.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD,
+                                 dword_p, dword_p, dword_p, wintypes.LPWSTR, wintypes.DWORD]
+            vol_info.restype = wintypes.BOOL
         _API = api
     return _API
 
@@ -214,6 +220,37 @@ class Directory:
 def pinned_identity(directory: Directory):
     """Read the identity of an open pin, without resolving its path again."""
     return _info(directory.handles[-1], "directory")
+
+
+def _handle_filesystem_name(handle):
+    """Read the raw volume filesystem name from an open Windows handle."""
+    try:
+        fn = getattr(_api(), "GetVolumeInformationByHandleW", None)
+        if fn is None:
+            return None
+        buf = ctypes.create_unicode_buffer(261)
+        if not fn(handle, None, 0, None, None, None, buf, len(buf)):
+            return None
+        return buf.value or None
+    except (OSError, ValueError, TypeError, AttributeError, ctypes.ArgumentError):
+        return None
+
+
+def _pinned_filesystem_name(directory: Directory):
+    """Read the raw volume filesystem name from an open pin's leaf handle."""
+    handles = getattr(directory, "handles", None)
+    if not handles:
+        return None
+    return _handle_filesystem_name(handles[-1])
+
+
+def _path_filesystem_name(path):
+    """Best-effort raw filesystem name for diagnostics via a short-lived pin."""
+    try:
+        with Directory(path) as directory:
+            return _pinned_filesystem_name(directory)
+    except (OSError, ValueError):
+        return None
 
 
 def identity(path, kind):

@@ -1076,7 +1076,11 @@ class RunnerAccountingTests(unittest.TestCase):
             "tests.test_p2_anchored.AnchoredCase.test_worker_timeout_kills_paused_worker",
             "tests.test_p2_anchored.AnchoredCase.test_worker_unavailable_leaves_no_files",
         ), "POSIX worker"))
-        self.assertEqual(52, len(expected))
+        expected[
+            "tests.test_p2_anchored_usbfs.FilesystemDetectionUnitTests."
+            "test_live_posix_filesystem_detection_returns_canonical_value"
+        ] = "real POSIX fstatfs check runs on macOS and Linux"
+        self.assertEqual(53, len(expected))
         self.assertEqual(expected, self.rv.WINDOWS_ABSENT_CONDITION_SKIPS)
         for test_id, reason in expected.items():
             self.assertEqual(reason, self.rv.WINDOW_ONLY_SKILL_SKIPS[test_id])
@@ -1106,6 +1110,10 @@ class RunnerAccountingTests(unittest.TestCase):
                        "test_relative_root_survives_process_cwd_change",
                        "test_changed_missing_file_and_unc_roots_leave_trees_untouched",
                    )}
+        pin_ids[
+            "tests.test_p2_anchored_usbfs.FilesystemDetectionUnitTests."
+            "test_live_windows_filesystem_detection_returns_ntfs"
+        ] = "native Windows NTFS filesystem"
         self.assertEqual(dict({test_id: reason}, **pin_ids),
                          self.rv.POSIX_SKIPPED_WINDOWS_SKILL_TESTS)
         for pin_id, pin_reason in pin_ids.items():

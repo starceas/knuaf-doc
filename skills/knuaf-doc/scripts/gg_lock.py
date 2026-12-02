@@ -256,7 +256,8 @@ _PORT = _make_port()
 
 
 def _status(structure, *, lock_state="unprobed", reason=None, protocol=None,
-            owner=None, recovery_id=None, relocation_candidate=False):
+            owner=None, recovery_id=None, relocation_candidate=False,
+            filesystem="unknown"):
     return {
         "structure": structure,
         "lock_state": lock_state,
@@ -266,6 +267,7 @@ def _status(structure, *, lock_state="unprobed", reason=None, protocol=None,
         "observed_at": _utcnow(),
         "recovery_id": recovery_id,
         "relocation_candidate": relocation_candidate,
+        "filesystem": filesystem,
     }
 
 
@@ -521,6 +523,7 @@ def _inspect(root):
 def inspect_lock(root):
     """Pure structural/owner read: no owner/guard/receipt writes."""
     status, _detail = _inspect(root)
+    status["filesystem"] = gg_fs._path_filesystem_type(root)
     return status
 
 
@@ -584,6 +587,7 @@ def probe_lock(root):
     """One nonblocking acquire/release on a valid ready v2 control. No
     owner write, no guard-byte read, no automatic retry."""
     status, detail = _inspect(root)
+    status["filesystem"] = gg_fs._path_filesystem_type(root)
     if status["structure"] != "ready" or status["reason"] is not None:
         status["lock_state"] = "unavailable"
         status["reason"] = status["reason"] or status["structure"]
@@ -1153,7 +1157,8 @@ def cleanup_owner(root):
     finally:
         _release_fd(fd)
     result = _status("ready", lock_state="free",
-                     protocol=status["protocol"])
+                     protocol=status["protocol"],
+                     filesystem=gg_fs._path_filesystem_type(root))
     result["owner_cleaned"] = cleaned
     return result
 
@@ -1660,6 +1665,11 @@ _ANCHOR_REAP_TIMEOUT = 5
 # three pre-commit/cleanup states. "blocked" with "committed" contradicts
 # itself and is rejected by _anchor_result.
 _ANCHOR_BLOCKED_STATES = ("not_committed", "indeterminate", "committed_cleanup_pending")
+_UNSUPPORTED_FILESYSTEMS = frozenset({"fat32", "exfat", "msdos", "vfat"})
+
+
+def _is_unsupported_filesystem(fs_type) -> bool:
+    return isinstance(fs_type, str) and fs_type.strip().lower() in _UNSUPPORTED_FILESYSTEMS
 
 
 def _anchor_read(events, fd: int, deadline: float, limit: int) -> bytes:
@@ -1769,6 +1779,8 @@ def _upgrade_offline_anchored(root, *, offline_confirmed, expected_identity, res
                 return _recovery_result(resume_id, "blocked", "not_committed", reason)
             if not gg_fs.same_identity(actual, expected):
                 return _recovery_result(resume_id, "blocked", "not_committed", "target_changed")
+            if _is_unsupported_filesystem(gg_fs._pinned_filesystem_type(pin, winfs=gg_winfs)):
+                return _recovery_result(resume_id, "blocked", "not_committed", "unsupported_filesystem")
             # Keep the entire chain pinned through cleanup. Only its
             # validated absolute path is independent of process cwd.
             _run_fault("anchored")
@@ -1795,6 +1807,8 @@ def _upgrade_offline_anchored(root, *, offline_confirmed, expected_identity, res
             return _recovery_result(resume_id, "blocked", "not_committed", reason)
         if not gg_fs.same_identity(actual, expected):
             return _recovery_result(resume_id, "blocked", "not_committed", "target_changed")
+        if _is_unsupported_filesystem(gg_fs._fd_filesystem_type(directory_fd)):
+            return _recovery_result(resume_id, "blocked", "not_committed", "unsupported_filesystem")
 
         try:
             read_fd, write_fd = os.pipe()

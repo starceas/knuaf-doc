@@ -368,6 +368,11 @@ WINDOWS_ABSENT_CONDITION_SKIPS.update(dict.fromkeys((
     "tests.test_p2_anchored.AnchoredCase."
     "test_worker_unavailable_leaves_no_files",
 ), _POSIX_ANCHORED_WORKER_REASON))
+# v0.6.7 PR-3b: POSIX fstatfs 실물 확인, win32에 없음; 대응 시험 test_live_windows_filesystem_detection_returns_ntfs
+WINDOWS_ABSENT_CONDITION_SKIPS[
+    "tests.test_p2_anchored_usbfs.FilesystemDetectionUnitTests."
+    "test_live_posix_filesystem_detection_returns_canonical_value"
+] = "real POSIX fstatfs check runs on macOS and Linux"
 WINDOW_ONLY_SKILL_SKIPS.update(WINDOWS_ABSENT_CONDITION_SKIPS)
 WINDOW_ONLY_SKILL_SKIP_RULE = "Windows-only product path (exact id and reason)"
 
@@ -398,6 +403,12 @@ POSIX_SKIPPED_WINDOWS_SKILL_TESTS.update(dict.fromkeys((
     "tests.test_p2_anchored_windows.WindowsPin."
     "test_changed_missing_file_and_unc_roots_leave_trees_untouched",
 ), "native Windows filesystem"))
+# v0.6.7 PR-3b: native Windows NTFS check for GetVolumeInformationByHandleW
+# on an open Directory pin; proven by windows-full.
+POSIX_SKIPPED_WINDOWS_SKILL_TESTS[
+    "tests.test_p2_anchored_usbfs.FilesystemDetectionUnitTests."
+    "test_live_windows_filesystem_detection_returns_ntfs"
+] = "native Windows NTFS filesystem"
 POSIX_SKIPPED_WINDOWS_SKILL_RULE = (
     "Windows-only skill test off win32 (exact id and reason)")
 
